@@ -17,6 +17,8 @@ export type MiniPr = {
   checks: 'pass' | 'fail' | 'pending' | 'none'
 }
 export type EffortState = { setting: string | null; sent: string | null }
+/** Voice dictation as configured: `tap` to start and stop, or `hold` the key to talk. */
+export type Voice = { enabled: boolean; mode: 'tap' | 'hold' }
 export type PrFeed = { branch: string; prs: MiniPr[]; error: string | null }
 
 declare module 'claude-code' {
@@ -29,6 +31,7 @@ declare module 'claude-code' {
       effort: Shaped<EffortState>
       tick: number
       isHidden: boolean
+      voice: Shaped<Voice | null>
     }
   }
 }

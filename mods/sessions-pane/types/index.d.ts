@@ -38,6 +38,8 @@ declare module 'claude-code' {
       showDone: boolean
       /** The worktrees no session uses listed rather than counted. */
       showTrees: boolean
+      /** The open PRs no session owns listed with their titles rather than as numbers. */
+      showFree: boolean
     }
   }
 }
