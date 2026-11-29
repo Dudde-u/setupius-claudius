@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { UsageUnit } from 'claude-code'
-import { alerts, billing, contextFill, effortLabel, modelName, timeLeft, tokens } from './register'
+import { alerts, billing, burnRate, burnText, contextFill, effortLabel, modelName, timeLeft, tokens, voiceOf } from './register'
 
 const NOW = Date.parse('2026-11-18T12:00:00Z')
 const PRS = JSON.stringify([
@@ -78,7 +78,7 @@ test('alerts: spent first, then nearly spent; nothing when all is well', async (
   expect(alerts({ ...BASE, tokens: 10_000, limits: [{ kind: 'five_hour', percentUsed: 50 }] }, null, NOW)).toEqual([])
 })
 
-type Opts = { window?: { tokens: number }; gh?: number; opened?: string[]; breakdownMisses?: number; limits?: { kind: string; percentUsed: number; resetsAt?: string }[] }
+type Opts = { voice?: unknown; home?: string; files?: Record<string, string>; window?: { tokens: number }; gh?: number; opened?: string[]; breakdownMisses?: number; limits?: { kind: string; percentUsed: number; resetsAt?: string }[] }
 
 async function boot($: any, on: any, opts: Opts = {}) {
   on('command.register', (_: unknown, e: { name: string }) => ({ value: { command: e.name } }))
@@ -87,9 +87,12 @@ async function boot($: any, on: any, opts: Opts = {}) {
   on('clock.every', () => ({ value: undefined }))
   on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
   on('session.model', () => ({ value: 'claude-opus-5-5[1m]' }))
-  on('env.get', () => ({ value: undefined }))
+  on('env.get', (_: unknown, e: { name: string }) => ({ value: e.name === 'HOME' ? opts.home : undefined }))
   on('config.list', () => ({ value: [] }))
-  on('fs.read', () => ({ value: '{"modelSettings":{"claude-opus-5-5":{"effortLevel":"high"}}}' }))
+  if (opts.voice !== undefined) on('settings.read', () => ({ value: opts.voice }))
+  on('fs.read', (_: unknown, e: { path: string }) => ({
+    value: opts.files?.[e.path] ?? '{"modelSettings":{"claude-opus-5-5":{"effortLevel":"high"}}}',
+  }))
   let misses = opts.breakdownMisses ?? 0
   on('session.usage', (_: unknown, e: { breakdown?: string } | undefined) => {
     const hasBreakdown = !!e?.breakdown && misses-- <= 0
@@ -145,7 +148,7 @@ test('band: alert first, meters, model row, head PR opens', async ($, on) => {
     expect((await ui.find({ type: 'Text', text: /^≈ / }))?.text).toBe('≈ $3.42')
     // 120k of a 200k auto-compact window, not 12% of the 1M model window.
     expect((await ui.find({ type: 'Text', text: /^60%$/ }))?.text).toBe('60%')
-    expect((await ui.find({ type: 'Text', text: /120k of 200k/ }))?.text).toBe(' 120k of 200k')
+    expect((await ui.find({ type: 'Text', text: /120k of 200k/ }))?.text).toMatch(/^Context \S+ 60% 120k of 200k   5-hour /)
     expect((await ui.find({ type: 'Text', text: /checks/ }))?.text).toBe(' · checks failed')
     expect((await ui.find({ type: 'Text', text: /more open PR/ }))?.text).toBe('+1 more open PR')
     // Nothing is said when nothing needs saying.
@@ -186,8 +189,8 @@ test('a command that moves the auto-compact window (say /config) moves the meter
   await ui.unmount()
 })
 
-test('the model row fits its column: the PR count, then the title, then the cost give way', async ($, on) => {
-  await boot($, on)
+test('the model row fits its column: the PR count, then the title, the cost, then voice give way', async ($, on) => {
+  await boot($, on, { voice: { voice: { enabled: true, mode: 'hold' } } })
   await $.session.measure({
     ...BUSY,
     rateLimits: [...BUSY.rateLimits, { kind: 'seven_day_opus', percentUsed: 80, resetsAt: '2026-11-20T10:00:00Z' }, { kind: 'seven_day_sonnet', percentUsed: 20 }],
@@ -215,12 +218,84 @@ test('layout by width: three rows with an alert, bars from 90 columns, titles fr
   expect(narrow).toEqual([
     '─'.repeat(80),
     '◆ 5-hour limit 93% used, resets in 2h 14m',
-    'Context 60%   5-hour 93% resets in 2h 14m   Week 61%',
+    // 61% three days and 22 hours in is a pace that runs out before the reset.
+    '◆ Week limit 61% used at 16%/day: runs out in 2d 12h, 13h 54m before it resets',
+    'Context 60%   5-hour 93% resets in 2h 14m   Week 61% 16%/day',
     'Opus 5.5 (1M)   effort high   ≈ $3.42   [PR #62 draft] · checks failed',
   ])
-  expect((await at(100))[3]).toBe('Opus 5.5 (1M)   effort high   ≈ $3.42   [PR #62 draft] · checks failed   +1 more open PR')
-  expect((await at(100))[2]).toBe('Context ████░░ 60%   5-hour ██████ 93% resets in 2h 14m   Week ████░░ 61%')
+  expect((await at(100))[4]).toBe('Opus 5.5 (1M)   effort high   ≈ $3.42   [PR #62 draft] · checks failed   +1 more open PR')
+  expect((await at(100))[3]).toBe('Context ████░░ 60%   5-hour ██████ 93% resets in 2h 14m   Week ████░░ 61% 16%/day')
   const wide = await at(140)
   expect(wide[0]).toBe('─'.repeat(140))
-  expect(wide[3]).toBe('Opus 5.5 (1M)   effort high   ≈ $3.42   [PR #62 draft] Dark mode: a calmer palette for the edi… · checks failed   +1 more open PR')
+  expect(wide[4]).toBe('Opus 5.5 (1M)   effort high   ≈ $3.42   [PR #62 draft] Dark mode: a calmer palette for the edi… · checks failed   +1 more open PR')
+})
+
+test('weekly burn rate: the pace since the week opened, and where it leaves the limit', async () => {
+  const at = (h: number) => NOW + h * 3_600_000
+  // Opened 3 days ago (resets in 4 days), 30% used: 10%/day, ~70% at the reset.
+  const steady = { kind: 'seven_day', percentUsed: 30, resetsAt: new Date(at(96)).toISOString() }
+  const b = burnRate(steady, NOW)!
+  expect([Math.round(b.perDay * 10) / 10, Math.round(b.atReset), b.runsOutIn]).toEqual([10, 70, undefined])
+  expect(burnText(b, NOW)).toBe('10%/day, ~70% by reset')
+  // 60% in 2 days: 30%/day runs out in 1d 8h, with 3d 16h of the week still to go.
+  const fast = { kind: 'seven_day', percentUsed: 60, resetsAt: new Date(at(120)).toISOString() }
+  expect(burnText(burnRate(fast, NOW)!, NOW)).toBe('30%/day, out in 1d 8h')
+  expect(alerts({ ...BASE, limits: [fast] }, null, NOW)).toEqual([
+    { key: 'a-seven_day', tone: 'warning', text: 'Week limit 60% used at 30%/day: runs out in 1d 8h, 3d 16h before it resets' },
+  ])
+  // Not a weekly limit, no reset time, or under half a day in: no pace.
+  expect(burnRate({ kind: 'five_hour', percentUsed: 50, resetsAt: new Date(at(2)).toISOString() }, NOW)).toBeNull()
+  expect(burnRate({ kind: 'seven_day', percentUsed: 30 }, NOW)).toBeNull()
+  expect(burnRate({ kind: 'seven_day', percentUsed: 5, resetsAt: new Date(at(7 * 24 - 6)).toISOString() }, NOW)).toBeNull()
+  // A slow week says nothing above the meters.
+  expect(alerts({ ...BASE, limits: [steady] }, null, NOW)).toEqual([])
+})
+
+test('voice: on or off, and how it listens', async () => {
+  expect(voiceOf({ enabled: true, mode: 'tap' }, undefined)).toEqual({ enabled: true, mode: 'tap' })
+  expect(voiceOf({ enabled: true }, undefined)).toEqual({ enabled: true, mode: 'hold' })
+  expect(voiceOf({ enabled: false, mode: 'tap' }, true)).toEqual({ enabled: false, mode: 'tap' })
+  expect(voiceOf(undefined, true)).toEqual({ enabled: true, mode: 'hold' })
+  expect(voiceOf(undefined, undefined)).toEqual({ enabled: false, mode: 'hold' })
+})
+
+test('band: the voice chip says how voice listens, nothing when it is off', async ($, on) => {
+  await boot($, on, { voice: { voice: { enabled: true, mode: 'tap' } } })
+  await $.session.measure(BUSY)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^voice / }))?.text).toBe('voice tap')
+  // The week meter carries its pace where there's room.
+  expect((await ui.find({ type: 'Text', text: /^ resets in 3d/ }))?.text).toBe(' resets in 3d 2h · 16%/day, out in 2d 12h')
+  await ui.unmount()
+  const narrow = await $.ui.mount({ ...BAND, surface: 'terminal', props: { ...BAND.props, bodyColumns: 60 } })
+  const lines = text(await narrow.drawn()).split('\n')
+  expect(lines[lines.length - 1]!.length).toBeLessThanOrEqual(60)
+  await narrow.unmount()
+})
+
+test('band: no voice chip when voice is off', async ($, on) => {
+  await boot($, on, { voice: { voice: { enabled: false, mode: 'tap' }, voiceEnabled: false } })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^voice/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a runaway week ranks last: context near full keeps its row', async () => {
+  const limits = [
+    { kind: 'five_hour', percentUsed: 92, resetsAt: '2026-11-18T14:14:00Z' },
+    { kind: 'seven_day', percentUsed: 60, resetsAt: new Date(NOW + 120 * 3_600_000).toISOString() },
+    { kind: 'seven_day_opus', percentUsed: 70, resetsAt: new Date(NOW + 120 * 3_600_000).toISOString() },
+  ]
+  expect(alerts({ ...BASE, tokens: 180_000, limits }, { tokens: 200_000, isModelLimit: false }, NOW).map(a => a.key)).toEqual(['a-five_hour', 'a-ctx'])
+  // With nothing else to say, one weekly pace row, not one per weekly limit.
+  expect(alerts({ ...BASE, limits: limits.slice(1) }, null, NOW).map(a => a.key)).toEqual(['a-seven_day'])
+})
+
+test('voice falls back to the user settings file when the merged settings leave it out', async ($, on) => {
+  await boot($, on, { voice: {}, home: '/h', files: { '/h/.claude/settings.json': '{"voice":{"enabled":true,"mode":"hold"}}' } })
+  await $.command.run({ command: 'voice', args: '', origin: 'user' } as never)
+  await $.session.measure(BUSY)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^voice / }))?.text).toBe('voice hold')
+  await ui.unmount()
 })

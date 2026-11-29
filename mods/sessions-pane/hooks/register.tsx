@@ -28,6 +28,7 @@ const snapshot = atom({ plugin: 'sessions-pane', key: 'snapshot' } as const, nul
 })
 const showDone = atom({ plugin: 'sessions-pane', key: 'showDone' } as const, false)
 const showTrees = atom({ plugin: 'sessions-pane', key: 'showTrees' } as const, false)
+const showFree = atom({ plugin: 'sessions-pane', key: 'showFree' } as const, false)
 
 type Fan = { id?: unknown; kind?: unknown; label?: unknown; doneAt?: unknown }
 type Job = {
@@ -404,6 +405,7 @@ export const register: Register = on => {
     const snap = await read($, snapshot)
     const doneOpen = await read($, showDone)
     const treesOpen = await read($, showTrees)
+    const freeOpen = await read($, showFree)
     const now = await $.clock.now()
 
     if (snap === null) return <Text>Loading sessions…</Text>
@@ -420,48 +422,47 @@ export const register: Register = on => {
     const done = snap.sessions.filter(s => !s.needsYou && s.state === 'done')
 
     // A PR is one press: its whole row opens it.
-    const prRow = (key: string, p: Pr, room: number) => {
-      const title = cut(p.title, room - String(p.number).length - 2 - (p.isDraft ? 6 : 0))
-      return p.isDraft ? (
+    const prRow = (key: string, p: Pr, room: number, lead = '') => {
+      const title = cut(p.title, room - lead.length - String(p.number).length - 2 - (p.isDraft ? 6 : 0))
+      return (
         <Button key={key} plain onPress={() => open(p.url)}>
-          {`#${p.number} `}
-          <Text>draft</Text>
-          {` ${title}`}
-        </Button>
-      ) : (
-        <Button key={key} plain onPress={() => open(p.url)}>
-          {`#${p.number} ${title}`}
+          {`${lead}#${p.number}${p.isDraft ? ' draft' : ''} ${title}`}
         </Button>
       )
     }
 
+    // One card per session: what it is and how it stands on one line, what it needs from
+    // you, what it's doing (only while it works), and what it owns, each line labelled.
     const card = (s: SessionRow) => {
       const t = toneOf(s)
       const quiet = !s.needsYou && s.state === 'working' && now - (Date.parse(s.updatedAt) || now) > QUIET_MS
       const agentTrees = s.trees.filter(isAgentTree).length
       const named = s.trees.filter(x => !isAgentTree(x)).map(x => treeName(x, snap.main))
-      const where = [...named, ...(agentTrees ? [`+${plural(agentTrees, 'agent worktree')}`] : [])].join(' ')
       const runs = [s.agents ? plural(s.agents, 'agent') : '', s.shells ? plural(s.shells, 'shell') : '']
         .filter(Boolean)
         .join(', ')
-      const foot = [where ? `in ${where}` : '', runs ? `${runs} running` : ''].filter(Boolean).join(' · ')
-      // Only a coloured card gets a frame; a done one would get a grey one.
-      const frame = boxed && t.color
+      const extra = [agentTrees ? `+${plural(agentTrees, 'agent worktree')}` : '', runs ? `${runs} running` : '']
+        .filter(Boolean)
+        .join(' · ')
+      const treeLine = named.length
+        ? `worktree ${named.join(', ')}${extra ? ` ${extra}` : ''}`
+        : extra
+      // What its own owns: line claims, when the join found nothing to show for it.
+      const claim = s.owns.replace(/(?:^|·)\s*next:.*$/i, '').replace(/\s*·\s*$/, '').trim()
+      const ownsNothing = s.prs.length === 0 && !treeLine
+      // Only a card that needs you gets a frame: it's the one to find at a glance.
+      const frame = boxed && s.needsYou
         ? ({ borderStyle: 'round', borderColor: t.color, paddingX: 1 } as const)
         : ({ marginBottom: 1 } as const)
       return (
         <Box key={`s-${s.id}`} flexDirection="column" {...frame}>
           <Box>
-            <Text color={t.color}>{t.glyph} </Text>
+            <Text color={t.color}>{`${t.glyph} `}</Text>
             <Text weight="bold" wrap="truncate-end">
               {s.name || s.id}
             </Text>
-          </Box>
-          <Box>
-            <Text color={t.color}>{t.label}</Text>
-            <Text wrap="truncate-end">
-              {` · ${s.id} · ${ago(s.updatedAt, now)}`}
-            </Text>
+            <Text color={t.color}>{` · ${t.label}`}</Text>
+            <Text wrap="truncate-end">{` · ${ago(s.updatedAt, now)}`}</Text>
             {quiet ? <Text color="warning"> · quiet</Text> : null}
           </Box>
           {s.needsYou ? (
@@ -469,11 +470,15 @@ export const register: Register = on => {
               {`→ ${s.next || 'waiting for your answer'}`}
             </Text>
           ) : null}
-          {s.detail ? <Text wrap="truncate-end">{s.detail}</Text> : null}
-          {s.prs.map(p => prRow(`pr-${s.id}-${p.number}`, p, inner))}
-          {foot ? <Text wrap="truncate-end">{foot}</Text> : null}
+          {s.state === 'working' && !s.needsYou && s.detail ? (
+            <Text wrap="truncate-end">{`doing: ${s.detail}`}</Text>
+          ) : null}
+          {s.prs.map(p => prRow(`pr-${s.id}-${p.number}`, p, inner, 'owns '))}
+          {treeLine ? <Text wrap="truncate-end">{treeLine}</Text> : null}
+          {ownsNothing ? (
+            <Text wrap="truncate-end">{claim && !/^nothing\b/i.test(claim) ? `owns: ${claim}` : 'owns nothing'}</Text>
+          ) : null}
           {!s.needsYou && s.next ? <Text wrap="truncate-end">{`next: ${s.next}`}</Text> : null}
-          {!s.next && s.owns ? <Text wrap="truncate-end">{`owns: ${s.owns}`}</Text> : null}
         </Box>
       )
     }
@@ -514,10 +519,15 @@ export const register: Register = on => {
         {snap.unownedPrs.length > 0 ? (
           <Box flexDirection="column" marginTop={1}>
             <Box>
-              <Text weight="bold">Open PRs no session owns</Text>
-              <Text>{` ${snap.unownedPrs.length}`}</Text>
+              <Text weight="bold">{`${plural(snap.unownedPrs.length, 'open PR')} no session owns`}</Text>
+              {freeOpen ? null : (
+                <Text wrap="truncate-end">{`: ${snap.unownedPrs.map(p => `#${p.number}`).join(' ')}`}</Text>
+              )}
             </Box>
-            {snap.unownedPrs.map(p => prRow(`free-${p.number}`, p, width))}
+            {freeOpen ? snap.unownedPrs.map(p => prRow(`free-${p.number}`, p, width)) : null}
+            <Button key="toggle-free" plain hotkey="o" onPress={() => void update($, showFree, v => !v)}>
+              {freeOpen ? 'Hide them' : 'List them'}
+            </Button>
           </Box>
         ) : null}
         {snap.unusedTrees.length > 0 ? (

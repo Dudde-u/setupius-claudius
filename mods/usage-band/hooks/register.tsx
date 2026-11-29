@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionContextUsage, SessionRateLimit, SessionCost } from 'claude-code'
 
-import type { Compaction, Limit, MiniPr, PrFeed, UsageSnap } from '../types'
+import type { Compaction, Limit, MiniPr, PrFeed, UsageSnap, Voice } from '../types'
 
 // What this session has left: context before it compacts, the plan's limits and when
 // they reset, then the model, effort, cost and this branch's PR. Two rows when all is
@@ -19,6 +19,8 @@ const effort = atom({ plugin: 'usage-band', key: 'effort' } as const, { setting:
 // Bumped every minute while a reset countdown is shown, so it stays current between turns.
 const tick = atom({ plugin: 'usage-band', key: 'tick' } as const, 0)
 const isHidden = atom({ plugin: 'usage-band', key: 'isHidden' } as const, false)
+// Voice dictation as configured (/voice or settings): on or off, and tap or hold.
+const voice = atom({ plugin: 'usage-band', key: 'voice' } as const, null, { shape: 'voice-1' })
 
 const PR_POLL_MS = 90_000
 // A meter turns amber here, and red once a limit is spent.
@@ -143,10 +145,36 @@ async function loadEffortSetting($: EngineInterface): Promise<void> {
   await update($, effort, prev => (prev.setting === value ? prev : { ...prev, setting: value }))
 }
 
+/**
+ * `voice: { enabled, mode }` from the merged settings; the older `voiceEnabled` when
+ * that's all there is. Mode is `hold` (hold the key to talk) unless set to `tap`.
+ */
+export function voiceOf(v: unknown, legacy: unknown): Voice {
+  const o = v && typeof v === 'object' ? (v as { enabled?: unknown; mode?: unknown }) : {}
+  const enabled = typeof o.enabled === 'boolean' ? o.enabled : legacy === true
+  return { enabled, mode: o.mode === 'tap' ? 'tap' : 'hold' }
+}
+
+async function loadVoice($: EngineInterface): Promise<void> {
+  try {
+    let all = (await $.settings.read()) as Record<string, unknown>
+    // The settings type doesn't list voice; if the merge leaves it out, read the user file.
+    if (all.voice === undefined && all.voiceEnabled === undefined) {
+      const home = await $.env.get('HOME')
+      all = (home ? ((await readSettings($, `${home}/.claude/settings.json`)) as Record<string, unknown> | null) : null) ?? {}
+    }
+    const next = voiceOf(all.voice, all.voiceEnabled)
+    await update($, voice, prev => (prev?.enabled === next.enabled && prev.mode === next.mode ? prev : next))
+  } catch {
+    // keep the last reading
+  }
+}
+
 /** A model or effort switch (/model, /effort, /config) can move all three. */
 async function reloadSetup($: EngineInterface, isCommand = false): Promise<void> {
   const changed = await loadModel($)
   await loadEffortSetting($)
+  if (isCommand) await loadVoice($)
   // Also retried until it reads: the breakdown can be missing before the session is bound,
   // and without it the meter would fall back to the model's (much larger) window.
   // A command (/config, /model) may move the window itself, so it always re-reads.
@@ -303,11 +331,45 @@ export function contextFill(u: UsageSnap, c: Compaction | null): { pct?: number;
   return { pct: Math.round((u.tokens / of) * 100), of }
 }
 
+const DAY = 86_400_000
+const WEEK = 7 * DAY
+
+export type Burn = { perDay: number; atReset: number; runsOutIn?: number; resetIn: number }
+
+/**
+ * How fast a weekly limit is going: its share per day since the window opened (a week
+ * before it resets), where that pace leaves it at the reset, and, if it gets to 100%
+ * first, how long until it does. null without a reset time, or under half a day into
+ * the week, when one busy hour would look like a runaway pace.
+ */
+export function burnRate(l: Limit, now: number): Burn | null {
+  if (!l.kind.startsWith('seven_day') || !l.resetsAt) return null
+  const reset = Date.parse(l.resetsAt)
+  const elapsed = now - (reset - WEEK)
+  if (!(elapsed >= DAY / 2) || reset <= now) return null
+  const perDay = (l.percentUsed / elapsed) * DAY
+  const atReset = l.percentUsed + (perDay * (reset - now)) / DAY
+  const out = l.percentUsed < 100 && atReset >= 100 ? ((100 - l.percentUsed) / perDay) * DAY : undefined
+  return { perDay, atReset, resetIn: reset - now, ...(out === undefined ? {} : { runsOutIn: out }) }
+}
+
+/** `2h 14m`, `3d 5h`: a span of milliseconds, as timeLeft says it. */
+function span(ms: number, now: number): string {
+  return timeLeft(new Date(now + ms).toISOString(), now)
+}
+
+/** `12%/day, ~70% by reset`, or `25%/day, out in 1d 4h` when the pace runs it out first. */
+export function burnText(b: Burn, now: number): string {
+  const rate = `${b.perDay < 10 ? b.perDay.toFixed(1).replace(/\.0$/, '') : Math.round(b.perDay)}%/day`
+  return b.runsOutIn === undefined ? `${rate}, ~${Math.round(b.atReset)}% by reset` : `${rate}, out in ${span(b.runsOutIn, now)}`
+}
+
 export type Alert = { key: string; text: string; tone: 'warning' | 'error' }
 
 /** What needs you, most urgent first: a spent limit, one nearly spent, context nearly full. */
 export function alerts(u: UsageSnap, c: Compaction | null, now: number): Alert[] {
   const out: Alert[] = []
+  const pace: Alert[] = []
   for (const l of order(u.limits)) {
     const left = timeLeft(l.resetsAt, now)
     const reset = left ? `, resets in ${left}` : ''
@@ -320,6 +382,16 @@ export function alerts(u: UsageSnap, c: Compaction | null, now: number): Alert[]
       })
     } else if (l.percentUsed >= LIMIT_ALERT_AT) {
       out.push({ key: `a-${l.kind}`, tone: 'warning', text: `${name} limit ${Math.round(l.percentUsed)}% used${reset}` })
+    } else {
+      // Not full yet, but this week's pace spends it before the reset.
+      const b = burnRate(l, now)
+      if (b?.runsOutIn !== undefined && b.resetIn - b.runsOutIn >= 3_600_000) {
+        pace.push({
+          key: `a-${l.kind}`,
+          tone: 'warning',
+          text: `${name} limit ${Math.round(l.percentUsed)}% used at ${burnText(b, now).replace(', out', ': runs out')}, ${span(b.resetIn - b.runsOutIn, now)} before it resets`,
+        })
+      }
     }
   }
   const ctx = contextFill(u, c)
@@ -327,11 +399,11 @@ export function alerts(u: UsageSnap, c: Compaction | null, now: number): Alert[]
     const why = c && !c.isModelLimit ? `auto-compacts at ${tokens(ctx.of)}` : 'near the model limit'
     out.push({ key: 'a-ctx', tone: 'warning', text: `Context ${Math.min(ctx.pct, 100)}% full, ${why}: /compact at a good break` })
   }
-  // Spent before nearly spent, and at most two rows of them.
-  return [...out.filter(a => a.tone === 'error'), ...out.filter(a => a.tone === 'warning')].slice(0, 2)
+  // Spent before nearly spent, then one week on a runaway pace; at most two rows.
+  return [...out.filter(a => a.tone === 'error'), ...out.filter(a => a.tone === 'warning'), ...pace.slice(0, 1)].slice(0, 2)
 }
 
-type Meter = { key: string; label: string; pct?: number; detail: string }
+type Meter = { key: string; label: string; pct?: number; detail: string; pace?: string }
 
 function meters(u: UsageSnap, c: Compaction | null, now: number): Meter[] {
   const ctx = contextFill(u, c)
@@ -344,7 +416,15 @@ function meters(u: UsageSnap, c: Compaction | null, now: number): Meter[] {
     },
     ...order(u.limits).map(l => {
       const left = timeLeft(l.resetsAt, now)
-      return { key: l.kind, label: labelOf(l.kind), pct: l.percentUsed, detail: left ? `resets in ${left}` : '' }
+      // The pace goes on the main week only: one per weekly limit would make the row wrap.
+      const b = l.kind === 'seven_day' && l.percentUsed < 100 ? burnRate(l, now) : null
+      return {
+        key: l.kind,
+        label: labelOf(l.kind),
+        pct: l.percentUsed,
+        detail: left ? `resets in ${left}` : '',
+        pace: b ? burnText(b, now) : '',
+      }
     }),
   ]
 }
@@ -360,9 +440,10 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'usage-band', description: 'Show or hide the usage band above the prompt' })
     await Promise.all([load($), loadModel($)])
-    await Promise.all([loadEffortSetting($), loadCompaction($)])
+    await Promise.all([loadEffortSetting($), loadCompaction($), loadVoice($)])
     void loadPrs($)
     $.clock.every(60_000, async () => {
+      void loadVoice($) // /voice, or an edit to settings.json
       const u = await read($, usage)
       if (u?.limits.some(l => l.resetsAt)) await update($, tick, n => n + 1)
     })
@@ -421,6 +502,8 @@ export const register: Register = on => {
     const mdl = modelName(await read($, model))
     const eff = effortLabel(await read($, effort))
     const feed = await read($, prs)
+    const vc = await read($, voice)
+    const voiceText = vc?.enabled ? `voice ${vc.mode}` : ''
 
     const { Box, Text, Button } = $.ui.resolve(e)
     const cols = e.props.bodyColumns
@@ -442,10 +525,12 @@ export const register: Register = on => {
     let title = isRoomy && head ? ` ${cut(head.title, 40)}` : ''
     let showCost = !!cost
     let showOthers = !!othersText
+    let showVoice = !!voiceText
     const rowLen = () =>
       [
         mdl,
         `effort ${eff}`,
+        showVoice ? voiceText : '',
         pay?.label ?? '',
         showCost ? cost : '',
         head ? `[${prLabel}]${title}${checks ? ` · ${checks.text}` : ''}` : '',
@@ -457,28 +542,31 @@ export const register: Register = on => {
     if (rowLen() > cols) showOthers = false
     if (rowLen() > cols) title = ''
     if (rowLen() > cols) showCost = false
+    if (rowLen() > cols) showVoice = false
     const openUrl = (url: string) => void (url && $.process.run(['open', url]))
 
-    const meter = (m: Meter) => {
+    // Each meter is a run of text inside one Text, so the row wraps like a sentence:
+    // what doesn't fit carries on to the next line rather than a whole meter dropping.
+    const meter = (m: Meter, i: number) => {
       const p = Math.max(0, m.pct ?? 0)
       const tone = m.pct === undefined ? undefined : toneOf(p)
       const filled = Math.max(0, Math.min(barW, Math.round((Math.min(p, 100) / 100) * barW)))
       // A limit's reset shows when there's room, or when it's getting full.
-      const showDetail = m.detail && (isRoomy || (m.key !== 'ctx' && p >= WARN_AT))
+      const showDetail = !!m.detail && (isRoomy || (m.key !== 'ctx' && p >= WARN_AT))
+      // The week's pace shows at every width: in full with room, else just the rate.
+      const pace = m.pace ? (isRoomy ? m.pace : m.pace.split(',')[0]!) : ''
+      const detail = [showDetail ? m.detail : '', pace].filter(Boolean).join(' · ')
       return (
-        <Box key={`m-${m.key}`}>
+        <Text key={`m-${m.key}`}>
+          {i ? '   ' : ''}
           <Text weight="bold">{`${m.label} `}</Text>
-          {barW > 0 ? (
-            <Box>
-              <Text color={tone}>{'█'.repeat(filled)}</Text>
-              <Text>{`${'░'.repeat(barW - filled)} `}</Text>
-            </Box>
-          ) : null}
+          {barW > 0 ? <Text color={tone}>{'█'.repeat(filled)}</Text> : null}
+          {barW > 0 ? <Text>{`${'░'.repeat(barW - filled)} `}</Text> : null}
           <Text color={tone} weight={tone ? 'bold' : undefined}>
             {m.pct === undefined ? '–' : `${Math.round(m.pct)}%`}
           </Text>
-          {showDetail ? <Text>{` ${m.detail}`}</Text> : null}
-        </Box>
+          {detail ? <Text>{` ${detail}`}</Text> : null}
+        </Text>
       )
     }
 
@@ -493,12 +581,11 @@ export const register: Register = on => {
             {`◆ ${a.text}`}
           </Text>
         ))}
-        <Box columnGap={3} flexWrap="wrap">
-          {meters(u, c, now).map(meter)}
-        </Box>
+        <Text key="meters">{meters(u, c, now).map(meter)}</Text>
         <Box columnGap={3} flexWrap="wrap">
           <Text weight="bold">{mdl}</Text>
           <Text color={effortTone(eff)}>{`effort ${eff}`}</Text>
+          {showVoice ? <Text>{voiceText}</Text> : null}
           {pay ? <Text color={pay.tone}>{pay.label}</Text> : null}
           {showCost ? <Text>{cost}</Text> : null}
           {head ? (

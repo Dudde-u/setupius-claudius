@@ -126,34 +126,43 @@ test('each PR lands on the session that owns it, and what needs the user comes f
     expect(joined).toMatch(/○ 1 done/)
 
     // ec922f6f first (its next step is the user's and #161 is open), then the working
-    // sessions newest first, then the done one folded to a line.
+    // sessions newest first, then the done one folded to a line. Cards go by name: the
+    // job id is left out.
     const at = (s: string) => joined.indexOf(s)
-    expect(at('ec922f6f')).toBeGreaterThan(-1)
-    expect(at('f5597e51')).toBeGreaterThan(at('ec922f6f'))
-    expect(at('q1q1q1q1')).toBeGreaterThan(at('f5597e51'))
-    expect(at('stale finished')).toBeGreaterThan(at('q1q1q1q1'))
+    expect(at('Contents of plan.md')).toBeGreaterThan(-1)
+    expect(at('merge batches pr-165')).toBeGreaterThan(at('Contents of plan.md'))
+    expect(at('slow one')).toBeGreaterThan(at('merge batches pr-165'))
+    expect(joined).not.toMatch(/ec922f6f|f5597e51|q1q1q1q1/)
+    expect(at('stale finished')).toBeGreaterThan(at('slow one'))
 
     const ec = joined.slice(at('Contents of plan.md'), at('merge batches pr-165'))
     expect(ec).toMatch(/needs you/)
     expect(ec).toMatch(/→ you merge #161/)
-    expect(ec).toMatch(/#161 next-phase skill/)
-    expect(ec).toMatch(/in next-phase-skill/)
+    expect(ec).toMatch(/owns #161 next-phase skill/)
+    expect(ec).toMatch(/worktree next-phase-skill/)
+    // What it did is left out of a card that needs you: the → line says what's asked.
+    expect(ec).not.toMatch(/ready to merge/)
 
     // f5597e51 owns #133 through its agent's worktree, #165 through its branch's
     // upstream and #164 by its running agent's label.
     const f5 = joined.slice(at('merge batches pr-165'), at('slow one'))
-    expect(f5).toMatch(/#133 login redirect/)
-    expect(f5).toMatch(/#165 fixes batch 2/)
-    expect(f5).toMatch(/#164 cache ttl/)
-    expect(f5).toMatch(/in merge-batches \(sync-batch-2\) \+1 agent worktree · 2 agents running/)
+    expect(f5).toMatch(/owns #133 login redirect/)
+    expect(f5).toMatch(/owns #165 fixes batch 2/)
+    expect(f5).toMatch(/owns #164 cache ttl/)
+    expect(f5).toMatch(/worktree merge-batches \(sync-batch-2\) \+1 agent worktree · 2 agents running/)
+    expect(f5).toMatch(/doing: I'll check each PR myself/)
     expect(f5).not.toMatch(/quiet/)
     expect(joined.slice(at('slow one'), at('stale finished'))).toMatch(/quiet/)
 
     // The other repo's session and the job with no state are left out; #170 is nobody's.
     expect(joined).not.toMatch(/elsewhere|eb33f2a3/)
-    const free = joined.slice(at('Open PRs no session owns'))
-    expect(free).toMatch(/#170 draft orphan/)
-    expect(free).not.toMatch(/#16[145]|#133/)
+    // #170 is nobody's: folded to its number, listed with its title on request.
+    const free = joined.slice(at('1 open PR no session owns'))
+    expect(free).toMatch(/^1 open PR no session owns\n: #170\n/)
+    expect(free).not.toMatch(/#16[145]|#133|orphan/)
+    await ui.press({ key: 'toggle-free' })
+    expect(await page(ui)).toMatch(/#170 draft orphan/)
+    await ui.press({ key: 'toggle-free' })
     // Worktrees no session uses are counted, and listed on request.
     expect(joined).toMatch(/Worktrees no session uses\n 1/)
     expect(joined).not.toMatch(/old-thing/)
@@ -166,11 +175,11 @@ test('each PR lands on the session that owns it, and what needs the user comes f
     const full = await page(ui)
     expect(full).toMatch(/next: you merge #150/)
     expect(full).not.toMatch(/→ you merge #150/)
-    // No grey: nothing is dimmed or `subtle`, and only the three coloured cards are
-    // framed, so the opened done card has no frame.
+    // No grey: nothing is dimmed or `subtle`, and only the card that needs you is
+    // framed.
     const all = (await ui.findAll({})) as unknown as { props: Record<string, unknown> }[]
     expect(all.filter(x => x.props.dimColor || x.props.color === 'subtle' || x.props.borderColor === 'subtle')).toEqual([])
-    expect(all.filter(x => x.props.borderStyle === 'round').length).toBe(3)
+    expect(all.filter(x => x.props.borderStyle === 'round').length).toBe(1)
     await ui.press({ key: 'toggle-done' })
     await ui.press({ key: 'toggle-trees' })
     await ui.unmount()
