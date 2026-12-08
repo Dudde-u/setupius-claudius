@@ -73,6 +73,45 @@ Only the card that needs you is framed. The open PRs nobody owns fold to one lin
 - **Keys:** `/sessions` opens and refreshes it, `d` shows or hides finished sessions,
   `w` shows or hides worktrees, `o` lists the PRs nobody owns, and `r` refreshes it.
 
+#### Needs a CLAUDE.md rule: the `owns:` line
+
+Claude doesn't write an `owns:` line by itself. Without one, a card still shows the
+session's state and what's running for it, but not what it owns, what comes next, or
+that it's waiting on you to merge something. Add this section to a `CLAUDE.md` Claude
+reads: `~/.claude/CLAUDE.md` for every project, or the project's own `CLAUDE.md` for
+just that one. `setup.sh` doesn't add it for you.
+
+````markdown
+## Say what the session owns
+
+End every report, each time you stop and hand back to the user, with one line:
+
+owns: #161 · worktree my-branch · next: you merge #161
+
+- Start the line with `owns:` exactly: plain text on its own line, not in a list, a
+  code span or bold.
+- List every open PR (`#161`) and worktree this session made or works in, including
+  its subagents', separated by ` · `. Write `owns: nothing` when there are none.
+- End with `· next:` and what happens next and who does it. Start it with `you` when
+  it's the user's move (`you merge #161`, `you decide on the schema`); otherwise
+  `waiting on CI`, `I fix the review comments`, or `nothing`.
+- When another session takes over a PR or worktree, drop it from your line.
+````
+
+How the pane reads it:
+
+- It takes the **last** line of the session's messages that starts with `owns:`
+  (case and leading spaces don't matter). Anything else on the way there is ignored,
+  so a line in a list or code span (`` `owns: …` ``) isn't seen.
+- Every `#N` links the card to that PR. A worktree is matched through its branch, so
+  the PRs and worktrees shown come from git and `gh`; the line's own text shows only
+  when they find nothing.
+- `next: you …` frames the card as needing you, as long as a PR it names is still
+  open (or, naming none, the session still owns one). Once that PR merges, the card
+  stops asking. Any other `next:` shows as a `next:` line.
+- Only background sessions are read; the line goes in their messages, which is why
+  it's at the end of every report.
+
 ### usage-band
 
 A band above the prompt. What needs you comes first, then the figures:
