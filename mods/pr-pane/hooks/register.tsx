@@ -7,6 +7,23 @@ const PANE = 'pr-pane'
 const TITLE = 'Pull requests'
 const POLL_MS = 60_000
 
+/**
+ * Why git or gh gave no PRs, in a few words, and whether PRs just don't apply in this
+ * folder (not a git repository, or no GitHub remote) rather than anything being wrong.
+ * The same in every mod that runs gh; keep the copies in step.
+ */
+export function trouble(said: string, exitCode?: number): { text: string; isOffRepo: boolean } {
+  const t = said.trim()
+  if (/not a git repository/i.test(t)) return { text: 'Not a git repository', isOffRepo: true }
+  if (/no git remotes found|none of the git remotes/i.test(t)) return { text: 'No GitHub remote', isOffRepo: true }
+  if (/gh auth login|not logged in/i.test(t)) return { text: 'gh not logged in: run gh auth login', isOffRepo: false }
+  if (exitCode === 127 || /ENOENT|executable file not found|command not found|spawn gh/i.test(t)) {
+    return { text: 'gh not installed', isOffRepo: false }
+  }
+  const line = (t.split('\n')[0] ?? '').replace(/^gh:\s*/, '')
+  return { text: line ? `gh failed: ${line.length > 60 ? `${line.slice(0, 59)}…` : line}` : 'gh failed', isOffRepo: false }
+}
+
 // Bump the shape tag when Pr's fields change: it drops what an older version stored.
 const snapshot = atom({ plugin: 'pr-pane', key: 'snapshot' } as const, null, {
   shape: 'pr-snapshot-1',
@@ -72,8 +89,14 @@ function refresh($: EngineInterface): Promise<void> {
           { timeoutMs: 20_000 },
         )
         if (r.exitCode !== 0) {
-          const msg = (r.stderr.trim().split('\n')[0] || `gh exited ${r.exitCode}`).slice(0, 160)
-          await update($, snapshot, prev => ({ branch, prs: prev?.prs ?? [], fetchedAt: now, error: msg }))
+          const t = trouble(r.stderr, r.exitCode)
+          await update($, snapshot, prev => ({
+            branch,
+            prs: t.isOffRepo ? [] : prev?.prs ?? [],
+            fetchedAt: now,
+            error: t.text,
+            isOffRepo: t.isOffRepo,
+          }))
           return
         }
         const raw = JSON.parse(r.stdout) as RawPr[]
@@ -90,8 +113,8 @@ function refresh($: EngineInterface): Promise<void> {
         const next: PrSnapshot = { branch, prs, fetchedAt: now, error: null }
         await update($, snapshot, () => next)
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        await update($, snapshot, prev => ({ branch, prs: prev?.prs ?? [], fetchedAt: now, error: msg.slice(0, 160) }))
+        const t = trouble(err instanceof Error ? err.message : String(err))
+        await update($, snapshot, prev => ({ branch, prs: prev?.prs ?? [], fetchedAt: now, error: t.text, isOffRepo: t.isOffRepo }))
       }
     })().finally(() => {
       refreshing = null
@@ -102,9 +125,11 @@ function refresh($: EngineInterface): Promise<void> {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'prs', description: 'Open the pull requests pane and refresh it' })
-    void refresh($)
     $.clock.every(POLL_MS, () => void refresh($))
-    void $.ui.open({ id: PANE, title: TITLE })
+    // Opens by itself only where there are PRs to show; /prs opens it anywhere.
+    void refresh($).then(async () => {
+      if (!(await read($, snapshot))?.isOffRepo) await $.ui.open({ id: PANE, title: TITLE })
+    })
     return next(e)
   })
 
@@ -132,6 +157,7 @@ export const register: Register = on => {
     const now = await $.clock.now()
 
     if (snap === null) return <Text dimColor>Loading pull requests…</Text>
+    if (snap.isOffRepo) return <Text dimColor wrap="truncate-end">{`${snap.error}: no pull requests here.`}</Text>
 
     const mine = snap.prs.find(p => p.branch === snap.branch)
 
@@ -145,7 +171,7 @@ export const register: Register = on => {
           {mine ? `→ PR #${mine.number}` : 'no open PR for this branch'}
         </Text>
         <Text> </Text>
-        {snap.error && <Text color="error" wrap="truncate-end">{snap.error}</Text>}
+        {snap.error && <Text dimColor wrap="truncate-end">{snap.error}</Text>}
         {snap.prs.length === 0 && !snap.error && <Text dimColor>No open pull requests.</Text>}
         {snap.prs.map(p => {
           const c = CHECK_GLYPH[p.checks]

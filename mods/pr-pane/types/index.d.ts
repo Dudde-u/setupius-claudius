@@ -14,6 +14,8 @@ export type PrSnapshot = {
   prs: Pr[]
   fetchedAt: number
   error: string | null
+  /** PRs don't apply in this folder: not a git repository, or no GitHub remote. */
+  isOffRepo?: boolean
 }
 
 declare module 'claude-code' {

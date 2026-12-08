@@ -53,8 +53,8 @@ npx -y -p typescript@5 tsc -p mods/<name> --noEmit   # once the types are laid
 ### pr-pane
 
 A pane beside the chat with the repo's open PRs (from `gh`), their checks and review
-state, and the current branch. It opens when a session starts and refreshes every
-minute. `/prs` opens and refreshes it, and `r` refreshes it.
+state, and the current branch. It opens when a session starts in a GitHub repository and
+refreshes every minute. `/prs` opens and refreshes it anywhere, and `r` refreshes it.
 
 ### sessions-pane
 
@@ -70,6 +70,8 @@ Only the card that needs you is framed. The open PRs nobody owns fold to one lin
 (`3 open PRs no session owns: #431 #398 #196`).
 
 - **Refresh:** session states every 3 seconds; worktrees and PRs (git, `gh`) every minute.
+- **Outside a git repository** it doesn't open by itself (`/sessions` still does, and says
+  so in one line). In a repository with no GitHub remote it lists the sessions without PRs.
 - **Keys:** `/sessions` opens and refreshes it, `d` shows or hides finished sessions,
   `w` shows or hides worktrees, `o` lists the PRs nobody owns, and `r` refreshes it.
 
@@ -141,3 +143,10 @@ Opus 5.5 (1M)   effort high   voice tap   ≈ $3.42   PR #62 draft · checks fai
   too wide it drops the other-PR count, then the PR title, then the cost, then voice.
 - **Colour** comes from the theme only, and only on what needs you. `/usage-band`
   hides or shows the band.
+
+### When git or `gh` can't help
+
+Nothing is shown where PRs don't apply: outside a git repository, or in one with no
+GitHub remote, pr-pane stays shut and the band has no PR words. When `gh` is missing,
+logged out or failing, each mod says so in one short dim line (`gh not logged in: run
+gh auth login`, `gh failed: …`), never a red error.

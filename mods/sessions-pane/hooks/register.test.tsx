@@ -344,7 +344,38 @@ test('a gh failure still lists the sessions', async ($, on) => {
 
   await $.command.run({ command: 'sessions', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /not logged in/ }))?.text).toBe('gh: gh: not logged in; PRs left out')
+  expect((await ui.find({ type: 'Text', text: /not logged in/ }))?.text).toBe('PRs left out: gh not logged in: run gh auth login')
   expect(await page(ui)).toMatch(/○ Contents of plan\.md · /)
+  await ui.unmount()
+})
+
+test('outside a git repository: one dim line; no GitHub remote: sessions, no error', async ($, on) => {
+  let inRepo = false
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('clock.now', () => ({ value: Date.parse('2026-11-21T18:01:00Z') }))
+  on('env.get', () => ({ value: HOME }))
+  on('process.run', (_, e) => {
+    const say = (stderr: string) => ({ value: { exitCode: 1, stdout: '', stderr, isStdoutTruncated: false, isStderrTruncated: false } })
+    if ((e.argv as readonly string[])[0] === 'git') return inRepo ? ok(WORKTREES) : say('fatal: not a git repository')
+    return say(inRepo ? 'no git remotes found' : 'failed to run git: fatal: not a git repository')
+  })
+  on('fs.list', () => ({ value: [{ name: 'ec922f6f', kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false }] }))
+  on('fs.stat', () => {
+    throw new Error('ENOENT')
+  })
+  on('fs.read', () => ({ value: JSON.stringify(STATES.ec922f6f) }))
+
+  const run = () => $.command.run({ command: 'sessions', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } })
+  await run()
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await page(ui)).toBe('Not a git repository: no sessions to show here.')
+  await ui.unmount()
+
+  inRepo = true
+  await run()
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await page(ui)).toMatch(/○ Contents of plan\.md · /)
+  expect(await page(ui)).not.toMatch(/remote|PRs left out|git repository/)
   await ui.unmount()
 })

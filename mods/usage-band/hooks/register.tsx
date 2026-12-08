@@ -23,6 +23,23 @@ const isHidden = atom({ plugin: 'usage-band', key: 'isHidden' } as const, false)
 const voice = atom({ plugin: 'usage-band', key: 'voice' } as const, null, { shape: 'voice-1' })
 
 const PR_POLL_MS = 90_000
+
+/**
+ * Why git or gh gave no PRs, in a few words, and whether PRs just don't apply in this
+ * folder (not a git repository, or no GitHub remote) rather than anything being wrong.
+ * The same in every mod that runs gh; keep the copies in step.
+ */
+export function trouble(said: string, exitCode?: number): { text: string; isOffRepo: boolean } {
+  const t = said.trim()
+  if (/not a git repository/i.test(t)) return { text: 'Not a git repository', isOffRepo: true }
+  if (/no git remotes found|none of the git remotes/i.test(t)) return { text: 'No GitHub remote', isOffRepo: true }
+  if (/gh auth login|not logged in/i.test(t)) return { text: 'gh not logged in: run gh auth login', isOffRepo: false }
+  if (exitCode === 127 || /ENOENT|executable file not found|command not found|spawn gh/i.test(t)) {
+    return { text: 'gh not installed', isOffRepo: false }
+  }
+  const line = (t.split('\n')[0] ?? '').replace(/^gh:\s*/, '')
+  return { text: line ? `gh failed: ${line.length > 60 ? `${line.slice(0, 59)}…` : line}` : 'gh failed', isOffRepo: false }
+}
 // A meter turns amber here, and red once a limit is spent.
 const WARN_AT = 75
 // A limit this full, or context this close to compacting, gets a row of its own.
@@ -234,8 +251,8 @@ function loadPrs($: EngineInterface): Promise<void> {
         { timeoutMs: 20_000 },
       )
       if (r.exitCode !== 0) {
-        const msg = (r.stderr.trim().split('\n')[0] || `gh exited ${r.exitCode}`).slice(0, 120)
-        return void (await put({ branch, prs: kept, error: msg }))
+        const t = trouble(r.stderr, r.exitCode)
+        return void (await put({ branch, prs: t.isOffRepo ? [] : kept, error: t.text, isOffRepo: t.isOffRepo }))
       }
       const raw = JSON.parse(r.stdout) as {
         number: number
@@ -258,8 +275,8 @@ function loadPrs($: EngineInterface): Promise<void> {
         })),
       })
     } catch (err) {
-      const msg = (err instanceof Error ? err.message : String(err)).slice(0, 120)
-      await put({ branch, prs: kept, error: msg })
+      const t = trouble(err instanceof Error ? err.message : String(err))
+      await put({ branch, prs: kept, error: t.text, isOffRepo: t.isOffRepo })
     }
   })().finally(() => {
     fetchingPrs = null
@@ -518,7 +535,8 @@ export const register: Register = on => {
     const others = openPrs.length - (head ? 1 : 0)
     const checks = head ? CHECKS[head.checks] : null
     const prLabel = head ? `PR #${head.number}${head.isDraft ? ' draft' : ''}` : ''
-    const errText = feed?.error ? `PRs unavailable: ${feed.error}` : ''
+    // Nothing at all where PRs don't apply (no repository, no GitHub remote).
+    const errText = feed?.error && !feed.isOffRepo ? `PRs: ${feed.error}` : ''
     const othersText = others > 0 ? `+${others} more open PR${others === 1 ? '' : 's'}` : ''
     // The info row is kept to one line: what matters least gives way first.
     const GAP = 3
@@ -599,7 +617,7 @@ export const register: Register = on => {
           ) : null}
           {showOthers ? <Text>{othersText}</Text> : null}
           {errText ? (
-            <Text color="error" wrap="truncate-end">
+            <Text dimColor wrap="truncate-end">
               {errText}
             </Text>
           ) : null}

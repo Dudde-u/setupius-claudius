@@ -259,6 +259,23 @@ type Repo = { trees: Tree[]; prs: Pr[]; main: string; error: string | null; fetc
 let repo: Repo | null = null
 let drawn = ''
 
+/**
+ * Why git or gh gave no PRs, in a few words, and whether PRs just don't apply in this
+ * folder (not a git repository, or no GitHub remote) rather than anything being wrong.
+ * The same in every mod that runs gh; keep the copies in step.
+ */
+export function trouble(said: string, exitCode?: number): { text: string; isOffRepo: boolean } {
+  const t = said.trim()
+  if (/not a git repository/i.test(t)) return { text: 'Not a git repository', isOffRepo: true }
+  if (/no git remotes found|none of the git remotes/i.test(t)) return { text: 'No GitHub remote', isOffRepo: true }
+  if (/gh auth login|not logged in/i.test(t)) return { text: 'gh not logged in: run gh auth login', isOffRepo: false }
+  if (exitCode === 127 || /ENOENT|executable file not found|command not found|spawn gh/i.test(t)) {
+    return { text: 'gh not installed', isOffRepo: false }
+  }
+  const line = (t.split('\n')[0] ?? '').replace(/^gh:\s*/, '')
+  return { text: line ? `gh failed: ${line.length > 60 ? `${line.slice(0, 59)}…` : line}` : 'gh failed', isOffRepo: false }
+}
+
 let refreshing: Promise<void> | null = null
 let rejoining: Promise<void> | null = null
 
@@ -294,9 +311,10 @@ function refresh($: EngineInterface): Promise<void> {
   if (refreshing) return refreshing
   refreshing = (async () => {
     const now = await $.clock.now()
-    const fail = (msg: string) => {
+    const fail = (msg: string, isOffRepo = false) => {
       drawn = ''
       return update($, snapshot, prev => ({
+        isOffRepo,
         main: prev?.main ?? '',
         sessions: prev?.sessions ?? [],
         unownedPrs: prev?.unownedPrs ?? [],
@@ -307,7 +325,7 @@ function refresh($: EngineInterface): Promise<void> {
     }
     try {
       const wt = await $.process.run(['git', 'worktree', 'list', '--porcelain'], { timeoutMs: 5000 })
-      if (wt.exitCode !== 0) return void (await fail('Not in a git repository.'))
+      if (wt.exitCode !== 0) return void (await fail('Not a git repository: no sessions to show here.', true))
       const refs = await $.process.run(
         ['git', 'for-each-ref', '--format=%(refname:lstrip=2) %(upstream:lstrip=3)', 'refs/heads'],
         { timeoutMs: 5000 },
@@ -330,13 +348,16 @@ function refresh($: EngineInterface): Promise<void> {
           isDraft: p.isDraft,
         }))
       } else {
-        error = `gh: ${(r.stderr.trim().split('\n')[0] || `exited ${r.exitCode}`).slice(0, 150)}; PRs left out`
+        // No GitHub remote: the sessions and worktrees still show, just without PRs.
+        const t = trouble(r.stderr, r.exitCode)
+        if (!t.isOffRepo) error = `PRs left out: ${t.text}`
       }
 
       repo = { trees, prs, main, error, fetchedAt: now }
       await rejoin($, true)
     } catch (err) {
-      await fail(err instanceof Error ? err.message : String(err))
+      const t = trouble(err instanceof Error ? err.message : String(err))
+      await fail(t.isOffRepo ? 'Not a git repository: no sessions to show here.' : t.text, t.isOffRepo)
     }
   })().finally(() => {
     refreshing = null
@@ -385,10 +406,12 @@ const isAgentTree = (t: Tree) => /\/agent-[^/]+$/.test(t.path)
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'sessions', description: 'Open the sessions pane and refresh it' })
-    void refresh($)
     $.clock.every(FAST_MS, () => void rejoin($))
     $.clock.every(SLOW_MS, () => void refresh($))
-    void $.ui.open({ id: PANE, title: TITLE })
+    // Opens by itself only in a git repository; /sessions opens it anywhere.
+    void refresh($).then(async () => {
+      if (!(await read($, snapshot))?.isOffRepo) await $.ui.open({ id: PANE, title: TITLE })
+    })
     return next(e)
   })
 
@@ -409,6 +432,7 @@ export const register: Register = on => {
     const now = await $.clock.now()
 
     if (snap === null) return <Text>Loading sessions…</Text>
+    if (snap.isOffRepo) return <Text dimColor wrap="truncate-end">{snap.error}</Text>
 
     // A card's round border and padding take four columns; below 36 there is no room.
     const width = Math.max(20, e.props.bodyColumns || 50)
@@ -502,7 +526,7 @@ export const register: Register = on => {
           {count(done.length, 'done', '○')}
         </Box>
         {snap.error ? (
-          <Text color="error" wrap="truncate-end">
+          <Text dimColor wrap="truncate-end">
             {snap.error}
           </Text>
         ) : null}

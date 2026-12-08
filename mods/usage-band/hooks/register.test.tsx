@@ -78,7 +78,7 @@ test('alerts: spent first, then nearly spent; nothing when all is well', async (
   expect(alerts({ ...BASE, tokens: 10_000, limits: [{ kind: 'five_hour', percentUsed: 50 }] }, null, NOW)).toEqual([])
 })
 
-type Opts = { voice?: unknown; home?: string; files?: Record<string, string>; window?: { tokens: number }; gh?: number; opened?: string[]; breakdownMisses?: number; limits?: { kind: string; percentUsed: number; resetsAt?: string }[] }
+type Opts = { voice?: unknown; home?: string; files?: Record<string, string>; window?: { tokens: number }; gh?: number; ghSaid?: string; opened?: string[]; breakdownMisses?: number; limits?: { kind: string; percentUsed: number; resetsAt?: string }[] }
 
 async function boot($: any, on: any, opts: Opts = {}) {
   on('command.register', (_: unknown, e: { name: string }) => ({ value: { command: e.name } }))
@@ -116,7 +116,7 @@ async function boot($: any, on: any, opts: Opts = {}) {
     }
     return e.argv[0] === 'git'
       ? { value: { exitCode: 0, stdout: 'feature-dark-mode\n', stderr: '', ...RUN } }
-      : { value: { exitCode: opts.gh ?? 0, stdout: opts.gh ? '' : PRS, stderr: opts.gh ? 'gh: offline' : '', ...RUN } }
+      : { value: { exitCode: opts.gh ?? 0, stdout: opts.gh ? '' : PRS, stderr: opts.gh ? (opts.ghSaid ?? 'gh: offline') : '', ...RUN } }
   })
   on('turn.step', async function* (_: unknown, e: { turnId: string; index: number }) {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
@@ -164,7 +164,7 @@ test('band: a gh failure says so; effort from per-model settings', async ($, on)
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /^effort / }))?.text).toBe('effort high')
   expect((await ui.find({ type: 'Text', text: /^API billing$/ }))?.text).toBe('API billing')
-  expect((await ui.find({ type: 'Text', text: /PRs unavailable/ }))?.text).toBe('PRs unavailable: gh: offline')
+  expect((await ui.find({ type: 'Text', text: /^PRs: / }))?.text).toBe('PRs: gh failed: offline')
   await ui.unmount()
 })
 
@@ -297,5 +297,20 @@ test('voice falls back to the user settings file when the merged settings leave 
   await $.session.measure(BUSY)
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /^voice / }))?.text).toBe('voice hold')
+  await ui.unmount()
+})
+
+test('band: no PR words at all outside a git repository', async ($, on) => {
+  await boot($, on, { gh: 1, ghSaid: 'failed to run git: fatal: not a git repository (or any of the parent directories): .git' })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^effort / }))?.text).toBe('effort high')
+  expect(await ui.find({ type: 'Text', text: /PRs|\bgit\b|\bgh\b/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('band: gh logged out is one short line', async ($, on) => {
+  await boot($, on, { gh: 4, ghSaid: 'To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate GH_TOKEN' })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^PRs: / }))?.text).toBe('PRs: gh not logged in: run gh auth login')
   await ui.unmount()
 })
