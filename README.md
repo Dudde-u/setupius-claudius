@@ -56,6 +56,59 @@ A pane beside the chat with the repo's open PRs (from `gh`), their checks and re
 state, and the current branch. It opens when a session starts and refreshes every
 minute. `/prs` opens and refreshes it, and `r` refreshes it.
 
+### machines-pane
+
+A pane beside the chat with the health of the Macs you work on over ssh: a CI Mac, an
+agent box. One card per host:
+
+- **reach:** how this machine gets there. Through Tailscale, it says whether the link
+  is direct on the LAN, direct over the internet, or through a relay (DERP), from
+  `tailscale status --json`. Otherwise it's plain ssh.
+- **ci:** for a CI queue folder (below): running (which commit, how long, how many are
+  waiting) or idle, and the last verdict with its age. A run without a verdict yet
+  never counts as one.
+- **temp:** the hottest CPU core, the SoC, the SSD and the battery. It reads the Apple
+  Silicon sensors with `/usr/bin/python3`, with no root and nothing to install. A
+  fanless Mac near 100 °C under a build is normal, so it warns from 103 °C under load,
+  or from 70 °C when idle.
+- **load, ram, disk:** load averages against cores, memory pressure and swap, the data
+  volume.
+- **ssd:** SMART health, wear, TB written, media errors and unsafe shutdowns (from
+  `smartctl` when it's there, else `diskutil`'s SMART status).
+- **power:** AC or on battery, charge, battery health against its design capacity,
+  cycles, low power mode.
+- **svc:** Postgres up or down, Claude sessions there by state (`claude agents`), and
+  when its Claude sign-in ends.
+- **sys:** macOS version, uptime, and the clock when it's off by 5 s or more.
+
+A host that stops answering keeps its last values, with how old they are.
+
+- **Refresh:** every minute; SMART, battery health and Claude sessions every 30
+  minutes. Every open session reads the same results (the plugin's store), and only one
+  probes a host at a time, so ten sessions still mean one ssh a minute per host.
+- **Read only:** the probe is a shell script sent on ssh's stdin. It writes, installs
+  and starts nothing on the host.
+- **Keys:** `/machines` opens it and probes now, and `r` probes now.
+
+Set it up in `/config` → machines-pane (or `pluginConfigs` in `settings.json`):
+
+```json
+"pluginConfigs": {
+  "machines-pane": {
+    "options": { "hosts": "ci-mac=CI, agent-box=agents", "ciDir": ".ci" }
+  }
+}
+```
+
+- `hosts` are ssh host names that log in without a password prompt (`BatchMode`),
+  each with an optional label after `=`.
+- `ciDir` is a folder under each host's home holding `lock/`, `queue/` and
+  `logs/*.log` whose last line is `local-ci: passed …` or `FAILED …`. Leave it empty
+  for none.
+
+It runs on macOS and Linux. This side needs `ssh`, plus the `tailscale` CLI for the
+path (on a Mac the app's own binary works too). The hosts are macOS.
+
 ### sessions-pane
 
 A pane beside the chat with each background session working on this repo: its state,
