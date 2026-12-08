@@ -1,0 +1,20 @@
+{
+  "name": "machines-pane",
+  "version": "0.1.0",
+  "description": "A pane beside the chat with the health of the Macs you reach over ssh: how they're reached (Tailscale, LAN or relay), CPU/SSD/battery temperatures, load, RAM, disk, SSD wear, battery health, a CI queue's state and the Claude sessions running there",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "hosts": {
+      "type": "string",
+      "title": "Hosts",
+      "description": "The ssh hosts to watch, comma-separated, each with an optional label after '=': 'ci-mac=CI, agent-box=agents'. They're macOS machines you reach with `ssh <host>` without a password prompt.",
+      "default": ""
+    },
+    "ciDir": {
+      "type": "string",
+      "title": "CI folder",
+      "description": "A folder under each host's home with a CI queue (lock/, queue/, logs/*.log ending in 'local-ci: passed|FAILED …'). Leave empty for none.",
+      "default": ""
+    }
+  }
+}
