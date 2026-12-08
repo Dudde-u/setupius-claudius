@@ -3,12 +3,44 @@
 My Claude Code setup: mods (Claude Code plugins that change its interface) kept under
 version control.
 
+## Quick start
+
+```
+git clone https://github.com/Dudde-u/setupius-claudius ~/setupius-claudius
+~/setupius-claudius/setup.sh
+```
+
+The script asks which mods to turn on. Then start a new Claude session. It needs
+`python3` (macOS and most Linux have it).
+
+pr-pane and sessions-pane also need the GitHub CLI (`gh`), logged in. The script checks.
+On a terminal it offers to install `gh` (with brew, apt, dnf or pacman, whichever you
+have) and to run `gh auth login`, asking before each; say no, or run it without a
+terminal, and it prints the commands to run yourself. `--no-deps` skips the check.
+
+`setup.sh` lists each mod's folder in this clone in `CLAUDE_CODE_PLUGIN_DIRS`, under
+`env` in `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`). Nothing is
+copied, so `git pull` updates the mods. Your other settings and other mod folders stay
+as they are, an older copy of the same mod is swapped for this one, the old file is
+kept as `settings.json.bak`, and running it twice changes nothing.
+
+```
+./setup.sh                      ask about each mod
+./setup.sh --all                every mod, no questions
+./setup.sh usage-band pr-pane   just these
+./setup.sh --remove pr-pane     take mods back out
+./setup.sh --list               show the mods and which are on
+./setup.sh --dry-run --all      show the change, write nothing (installs nothing)
+./setup.sh --no-deps pr-pane    skip the gh check
+```
+
 ## Mods
 
-Each folder under `mods/` is one mod. To use one, copy it to `~/.claude/mods/<name>/`
-and list that folder in `CLAUDE_CODE_PLUGIN_DIRS`. Interactive sessions reload it when
-a turn ends. Claude Code lays its own API types in `<mod>/.claude-plugin/types/` when
-it loads a mod (git ignores them), and each mod's `tsconfig.json` extends those types.
+Each folder under `mods/` is one mod. `setup.sh` turns them on; by hand, add the
+folder's absolute path to `CLAUDE_CODE_PLUGIN_DIRS` (paths joined by `:`) in the `env`
+of `~/.claude/settings.json`. Interactive sessions reload a mod when a turn ends.
+Claude Code lays its own API types in `<mod>/.claude-plugin/types/` when it loads a
+mod (git ignores them), and each mod's `tsconfig.json` extends those types.
 
 Check a mod with:
 
@@ -40,6 +72,45 @@ Only the card that needs you is framed. The open PRs nobody owns fold to one lin
 - **Refresh:** session states every 3 seconds; worktrees and PRs (git, `gh`) every minute.
 - **Keys:** `/sessions` opens and refreshes it, `d` shows or hides finished sessions,
   `w` shows or hides worktrees, `o` lists the PRs nobody owns, and `r` refreshes it.
+
+#### Needs a CLAUDE.md rule: the `owns:` line
+
+Claude doesn't write an `owns:` line by itself. Without one, a card still shows the
+session's state and what's running for it, but not what it owns, what comes next, or
+that it's waiting on you to merge something. Add this section to a `CLAUDE.md` Claude
+reads: `~/.claude/CLAUDE.md` for every project, or the project's own `CLAUDE.md` for
+just that one. `setup.sh` doesn't add it for you.
+
+````markdown
+## Say what the session owns
+
+End every report, each time you stop and hand back to the user, with one line:
+
+owns: #161 · worktree my-branch · next: you merge #161
+
+- Start the line with `owns:` exactly: plain text on its own line, not in a list, a
+  code span or bold.
+- List every open PR (`#161`) and worktree this session made or works in, including
+  its subagents', separated by ` · `. Write `owns: nothing` when there are none.
+- End with `· next:` and what happens next and who does it. Start it with `you` when
+  it's the user's move (`you merge #161`, `you decide on the schema`); otherwise
+  `waiting on CI`, `I fix the review comments`, or `nothing`.
+- When another session takes over a PR or worktree, drop it from your line.
+````
+
+How the pane reads it:
+
+- It takes the **last** line of the session's messages that starts with `owns:`
+  (case and leading spaces don't matter). Anything else on the way there is ignored,
+  so a line in a list or code span (`` `owns: …` ``) isn't seen.
+- Every `#N` links the card to that PR. A worktree is matched through its branch, so
+  the PRs and worktrees shown come from git and `gh`; the line's own text shows only
+  when they find nothing.
+- `next: you …` frames the card as needing you, as long as a PR it names is still
+  open (or, naming none, the session still owns one). Once that PR merges, the card
+  stops asking. Any other `next:` shows as a `next:` line.
+- Only background sessions are read; the line goes in their messages, which is why
+  it's at the end of every report.
 
 ### usage-band
 
