@@ -379,3 +379,30 @@ test('outside a git repository: one dim line; no GitHub remote: sessions, no err
   expect(await page(ui)).not.toMatch(/remote|PRs left out|git repository/)
   await ui.unmount()
 })
+
+test('the pane opens by itself only in a git repository', async ($, on) => {
+  const opened: string[] = []
+  let inRepo = false
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', (_, e) => {
+    opened.push(e.id)
+    return { value: { isPlaced: true } }
+  })
+  const clock = mock.clock(on, { now: Date.parse('2026-11-21T18:01:00Z') })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('env.get', () => ({ value: HOME }))
+  on('process.run', (_, e) => {
+    if ((e.argv as readonly string[])[0] !== 'git') throw new Error('spawn gh ENOENT')
+    return inRepo ? ok(WORKTREES) : { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('fs.list', () => ({ value: [] }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  expect(opened).toEqual([])
+
+  inRepo = true
+  await $.session.start({ cwd: MAIN, surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  expect(opened).toEqual(['sessions-pane'])
+})

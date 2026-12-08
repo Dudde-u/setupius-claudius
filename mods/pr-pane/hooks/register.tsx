@@ -7,22 +7,58 @@ const PANE = 'pr-pane'
 const TITLE = 'Pull requests'
 const POLL_MS = 60_000
 
+/** Why git or gh gave no PRs, and whether PRs just don't apply in this folder. */
+type Trouble = { text: string; isOffRepo: boolean }
+
 /**
- * Why git or gh gave no PRs, in a few words, and whether PRs just don't apply in this
- * folder (not a git repository, or no GitHub remote) rather than anything being wrong.
+ * A run that exited non-zero, from what it wrote to stderr: not a git repository and
+ * no GitHub remote mean PRs don't apply here, rather than anything being wrong.
  * The same in every mod that runs gh; keep the copies in step.
  */
-export function trouble(said: string, exitCode?: number): { text: string; isOffRepo: boolean } {
+export function trouble(said: string): Trouble {
   const t = said.trim()
   if (/not a git repository/i.test(t)) return { text: 'Not a git repository', isOffRepo: true }
   if (/no git remotes found|none of the git remotes/i.test(t)) return { text: 'No GitHub remote', isOffRepo: true }
   if (/gh auth login|not logged in/i.test(t)) return { text: 'gh not logged in: run gh auth login', isOffRepo: false }
-  if (exitCode === 127 || /ENOENT|executable file not found|command not found|spawn gh/i.test(t)) {
-    return { text: 'gh not installed', isOffRepo: false }
-  }
-  const line = (t.split('\n')[0] ?? '').replace(/^gh:\s*/, '')
+  return failed(t)
+}
+
+/** `gh failed: …`, its first line cut short. */
+function failed(said: string): Trouble {
+  const line = (said.split('\n')[0] ?? '').replace(/^gh:\s*/, '')
   return { text: line ? `gh failed: ${line.length > 60 ? `${line.slice(0, 59)}…` : line}` : 'gh failed', isOffRepo: false }
 }
+
+/**
+ * A run that rejected: `$.process.run` does when the command can't start (not
+ * installed) or outlives its timeout. Without git nothing here is a repository.
+ */
+export function unstarted(cmd: 'git' | 'gh', err: unknown): Trouble {
+  const said = err instanceof Error ? err.message : String(err)
+  if (/time(d)?\s*out/i.test(said)) return { text: `${cmd} timed out`, isOffRepo: false }
+  return cmd === 'git' ? { text: 'git not installed', isOffRepo: true } : { text: 'gh not installed', isOffRepo: false }
+}
+
+/** Runs gh: its output, or why there is none. */
+async function runGh($: EngineInterface, args: string[]): Promise<{ stdout: string } | Trouble> {
+  try {
+    const r = await $.process.run(['gh', ...args], { timeoutMs: 20_000 })
+    return r.exitCode === 0 ? { stdout: r.stdout } : trouble(r.stderr)
+  } catch (err) {
+    return unstarted('gh', err)
+  }
+}
+
+/** Parses gh's JSON; output it can't read is a failure, not a crash. */
+function parsed<T>(stdout: string): T | Trouble {
+  try {
+    return JSON.parse(stdout) as T
+  } catch (err) {
+    return failed(`unreadable output: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+const isTrouble = (v: unknown): v is Trouble => typeof v === 'object' && v !== null && 'isOffRepo' in v
 
 // Bump the shape tag when Pr's fields change: it drops what an older version stored.
 const snapshot = atom({ plugin: 'pr-pane', key: 'snapshot' } as const, null, {
@@ -74,48 +110,43 @@ function refresh($: EngineInterface): Promise<void> {
     refreshing = (async () => {
       const now = await $.clock.now()
       let branch = ''
+      let off: Trouble | null = null
       try {
         const b = await $.process.run(['git', 'branch', '--show-current'], { timeoutMs: 5000 })
-        branch = b.exitCode === 0 ? b.stdout.trim() || '(detached)' : ''
-      } catch {
-        branch = ''
-      }
-      try {
-        const r = await $.process.run(
-          [
-            'gh', 'pr', 'list', '--state', 'open', '--limit', '30', '--json',
-            'number,title,headRefName,url,isDraft,reviewDecision,updatedAt,statusCheckRollup',
-          ],
-          { timeoutMs: 20_000 },
-        )
-        if (r.exitCode !== 0) {
-          const t = trouble(r.stderr, r.exitCode)
-          await update($, snapshot, prev => ({
-            branch,
-            prs: t.isOffRepo ? [] : prev?.prs ?? [],
-            fetchedAt: now,
-            error: t.text,
-            isOffRepo: t.isOffRepo,
-          }))
-          return
-        }
-        const raw = JSON.parse(r.stdout) as RawPr[]
-        const prs: Pr[] = raw.map(p => ({
-          number: p.number,
-          title: p.title,
-          branch: p.headRefName,
-          url: p.url,
-          isDraft: p.isDraft,
-          checks: summarise(p.statusCheckRollup),
-          review: p.reviewDecision ?? '',
-          updatedAt: p.updatedAt,
-        }))
-        const next: PrSnapshot = { branch, prs, fetchedAt: now, error: null }
-        await update($, snapshot, () => next)
+        if (b.exitCode === 0) branch = b.stdout.trim() || '(detached)'
+        else if (trouble(b.stderr).isOffRepo) off = trouble(b.stderr)
       } catch (err) {
-        const t = trouble(err instanceof Error ? err.message : String(err))
-        await update($, snapshot, prev => ({ branch, prs: prev?.prs ?? [], fetchedAt: now, error: t.text, isOffRepo: t.isOffRepo }))
+        const t = unstarted('git', err)
+        if (t.isOffRepo) off = t
       }
+      // Off a repository gh has nothing to say (and needn't be installed): don't ask it.
+      const out = off ?? (await runGh($, [
+        'pr', 'list', '--state', 'open', '--limit', '30', '--json',
+        'number,title,headRefName,url,isDraft,reviewDecision,updatedAt,statusCheckRollup',
+      ]))
+      const raw = isTrouble(out) ? out : parsed<RawPr[]>(out.stdout)
+      if (isTrouble(raw)) {
+        await update($, snapshot, prev => ({
+          branch,
+          prs: raw.isOffRepo ? [] : prev?.prs ?? [],
+          fetchedAt: now,
+          error: raw.text,
+          isOffRepo: raw.isOffRepo,
+        }))
+        return
+      }
+      const prs: Pr[] = raw.map(p => ({
+        number: p.number,
+        title: p.title,
+        branch: p.headRefName,
+        url: p.url,
+        isDraft: p.isDraft,
+        checks: summarise(p.statusCheckRollup),
+        review: p.reviewDecision ?? '',
+        updatedAt: p.updatedAt,
+      }))
+      const next: PrSnapshot = { branch, prs, fetchedAt: now, error: null }
+      await update($, snapshot, () => next)
     })().finally(() => {
       refreshing = null
     })

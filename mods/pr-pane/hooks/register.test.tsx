@@ -47,19 +47,24 @@ test('a gh failure is one short line, not a blank pane', async ($, on) => {
 
 test('outside a git repository the pane stays shut, and /prs shows one line', async ($, on) => {
   const opened: string[] = []
+  let ghRuns = 0
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('ui.open', (_, e) => { opened.push(e.id); return { value: { isPlaced: true } } })
   const clock = mock.clock(on, { now: Date.parse('2026-11-18T12:00:00Z') })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('process.run', (_, e) => (e.argv as readonly string[])[0] === 'git'
     ? { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository (or any of the parent directories): .git', isStdoutTruncated: false, isStderrTruncated: false } }
-    : { value: { exitCode: 1, stdout: '', stderr: 'failed to run git: fatal: not a git repository (or any of the parent directories): .git', isStdoutTruncated: false, isStderrTruncated: false } })
+    : (() => {
+        ghRuns++
+        throw new Error('spawn gh ENOENT')
+      })())
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await clock.settle() // the session's first refresh, and what it opens
   expect(opened).toEqual([])
   await $.command.run({ command: 'prs', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await page(ui)).toBe('Not a git repository: no pull requests here.')
+  expect(ghRuns).toBe(0)
   await ui.unmount()
 })
 
@@ -80,4 +85,18 @@ test('inside a repository the pane opens by itself', async ($, on) => {
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await clock.settle() // the session's first refresh, and what it opens
   expect(opened).toEqual(['pr-pane'])
+})
+
+test('gh missing inside a repository is one short line', async ($, on) => {
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('clock.now', () => ({ value: Date.parse('2026-11-18T12:00:00Z') }))
+  on('process.run', (_, e) => {
+    if ((e.argv as readonly string[])[0] === 'git') return { value: { exitCode: 0, stdout: 'main\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    throw new Error('spawn gh ENOENT')
+  })
+  await $.command.run({ command: 'prs', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /gh not/ }))?.text).toBe('gh not installed')
+  await ui.unmount()
 })

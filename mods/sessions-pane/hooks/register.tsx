@@ -259,22 +259,58 @@ type Repo = { trees: Tree[]; prs: Pr[]; main: string; error: string | null; fetc
 let repo: Repo | null = null
 let drawn = ''
 
+/** Why git or gh gave no PRs, and whether PRs just don't apply in this folder. */
+type Trouble = { text: string; isOffRepo: boolean }
+
 /**
- * Why git or gh gave no PRs, in a few words, and whether PRs just don't apply in this
- * folder (not a git repository, or no GitHub remote) rather than anything being wrong.
+ * A run that exited non-zero, from what it wrote to stderr: not a git repository and
+ * no GitHub remote mean PRs don't apply here, rather than anything being wrong.
  * The same in every mod that runs gh; keep the copies in step.
  */
-export function trouble(said: string, exitCode?: number): { text: string; isOffRepo: boolean } {
+export function trouble(said: string): Trouble {
   const t = said.trim()
   if (/not a git repository/i.test(t)) return { text: 'Not a git repository', isOffRepo: true }
   if (/no git remotes found|none of the git remotes/i.test(t)) return { text: 'No GitHub remote', isOffRepo: true }
   if (/gh auth login|not logged in/i.test(t)) return { text: 'gh not logged in: run gh auth login', isOffRepo: false }
-  if (exitCode === 127 || /ENOENT|executable file not found|command not found|spawn gh/i.test(t)) {
-    return { text: 'gh not installed', isOffRepo: false }
-  }
-  const line = (t.split('\n')[0] ?? '').replace(/^gh:\s*/, '')
+  return failed(t)
+}
+
+/** `gh failed: …`, its first line cut short. */
+function failed(said: string): Trouble {
+  const line = (said.split('\n')[0] ?? '').replace(/^gh:\s*/, '')
   return { text: line ? `gh failed: ${line.length > 60 ? `${line.slice(0, 59)}…` : line}` : 'gh failed', isOffRepo: false }
 }
+
+/**
+ * A run that rejected: `$.process.run` does when the command can't start (not
+ * installed) or outlives its timeout. Without git nothing here is a repository.
+ */
+export function unstarted(cmd: 'git' | 'gh', err: unknown): Trouble {
+  const said = err instanceof Error ? err.message : String(err)
+  if (/time(d)?\s*out/i.test(said)) return { text: `${cmd} timed out`, isOffRepo: false }
+  return cmd === 'git' ? { text: 'git not installed', isOffRepo: true } : { text: 'gh not installed', isOffRepo: false }
+}
+
+/** Runs gh: its output, or why there is none. */
+async function runGh($: EngineInterface, args: string[]): Promise<{ stdout: string } | Trouble> {
+  try {
+    const r = await $.process.run(['gh', ...args], { timeoutMs: 20_000 })
+    return r.exitCode === 0 ? { stdout: r.stdout } : trouble(r.stderr)
+  } catch (err) {
+    return unstarted('gh', err)
+  }
+}
+
+/** Parses gh's JSON; output it can't read is a failure, not a crash. */
+function parsed<T>(stdout: string): T | Trouble {
+  try {
+    return JSON.parse(stdout) as T
+  } catch (err) {
+    return failed(`unreadable output: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+const isTrouble = (v: unknown): v is Trouble => typeof v === 'object' && v !== null && 'isOffRepo' in v
 
 let refreshing: Promise<void> | null = null
 let rejoining: Promise<void> | null = null
@@ -323,9 +359,20 @@ function refresh($: EngineInterface): Promise<void> {
         error: msg.slice(0, 160),
       }))
     }
+    // Off a repository there are no sessions on it to show, and gh isn't asked.
+    const offRepo = (t: Trouble) => fail(`${t.text}: no sessions to show here.`, true)
     try {
-      const wt = await $.process.run(['git', 'worktree', 'list', '--porcelain'], { timeoutMs: 5000 })
-      if (wt.exitCode !== 0) return void (await fail('Not a git repository: no sessions to show here.', true))
+      let wt: { exitCode: number; stdout: string; stderr: string }
+      try {
+        wt = await $.process.run(['git', 'worktree', 'list', '--porcelain'], { timeoutMs: 5000 })
+      } catch (err) {
+        const t = unstarted('git', err)
+        return void (await (t.isOffRepo ? offRepo(t) : fail(t.text)))
+      }
+      if (wt.exitCode !== 0) {
+        const t = trouble(wt.stderr)
+        return void (await (t.isOffRepo ? offRepo(t) : fail(`git failed: ${wt.stderr.trim().split('\n')[0] ?? ''}`)))
+      }
       const refs = await $.process.run(
         ['git', 'for-each-ref', '--format=%(refname:lstrip=2) %(upstream:lstrip=3)', 'refs/heads'],
         { timeoutMs: 5000 },
@@ -335,29 +382,25 @@ function refresh($: EngineInterface): Promise<void> {
 
       let prs: Pr[] = []
       let error: string | null = null
-      const r = await $.process.run(
-        ['gh', 'pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,title,headRefName,url,isDraft'],
-        { timeoutMs: 20_000 },
-      )
-      if (r.exitCode === 0) {
-        prs = (JSON.parse(r.stdout) as RawPr[]).map(p => ({
+      const out = await runGh($, ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,title,headRefName,url,isDraft'])
+      const raw = isTrouble(out) ? out : parsed<RawPr[]>(out.stdout)
+      if (!isTrouble(raw)) {
+        prs = raw.map(p => ({
           number: p.number,
           title: p.title,
           branch: p.headRefName,
           url: p.url,
           isDraft: p.isDraft,
         }))
-      } else {
-        // No GitHub remote: the sessions and worktrees still show, just without PRs.
-        const t = trouble(r.stderr, r.exitCode)
-        if (!t.isOffRepo) error = `PRs left out: ${t.text}`
+      } else if (!raw.isOffRepo) {
+        // No GitHub remote (off-repo for gh) says nothing: the sessions still show, without PRs.
+        error = `PRs left out: ${raw.text}`
       }
 
       repo = { trees, prs, main, error, fetchedAt: now }
       await rejoin($, true)
     } catch (err) {
-      const t = trouble(err instanceof Error ? err.message : String(err))
-      await fail(t.isOffRepo ? 'Not a git repository: no sessions to show here.' : t.text, t.isOffRepo)
+      await fail(`sessions-pane: ${err instanceof Error ? err.message : String(err)}`)
     }
   })().finally(() => {
     refreshing = null

@@ -24,22 +24,58 @@ const voice = atom({ plugin: 'usage-band', key: 'voice' } as const, null, { shap
 
 const PR_POLL_MS = 90_000
 
+/** Why git or gh gave no PRs, and whether PRs just don't apply in this folder. */
+type Trouble = { text: string; isOffRepo: boolean }
+
 /**
- * Why git or gh gave no PRs, in a few words, and whether PRs just don't apply in this
- * folder (not a git repository, or no GitHub remote) rather than anything being wrong.
+ * A run that exited non-zero, from what it wrote to stderr: not a git repository and
+ * no GitHub remote mean PRs don't apply here, rather than anything being wrong.
  * The same in every mod that runs gh; keep the copies in step.
  */
-export function trouble(said: string, exitCode?: number): { text: string; isOffRepo: boolean } {
+export function trouble(said: string): Trouble {
   const t = said.trim()
   if (/not a git repository/i.test(t)) return { text: 'Not a git repository', isOffRepo: true }
   if (/no git remotes found|none of the git remotes/i.test(t)) return { text: 'No GitHub remote', isOffRepo: true }
   if (/gh auth login|not logged in/i.test(t)) return { text: 'gh not logged in: run gh auth login', isOffRepo: false }
-  if (exitCode === 127 || /ENOENT|executable file not found|command not found|spawn gh/i.test(t)) {
-    return { text: 'gh not installed', isOffRepo: false }
-  }
-  const line = (t.split('\n')[0] ?? '').replace(/^gh:\s*/, '')
+  return failed(t)
+}
+
+/** `gh failed: …`, its first line cut short. */
+function failed(said: string): Trouble {
+  const line = (said.split('\n')[0] ?? '').replace(/^gh:\s*/, '')
   return { text: line ? `gh failed: ${line.length > 60 ? `${line.slice(0, 59)}…` : line}` : 'gh failed', isOffRepo: false }
 }
+
+/**
+ * A run that rejected: `$.process.run` does when the command can't start (not
+ * installed) or outlives its timeout. Without git nothing here is a repository.
+ */
+export function unstarted(cmd: 'git' | 'gh', err: unknown): Trouble {
+  const said = err instanceof Error ? err.message : String(err)
+  if (/time(d)?\s*out/i.test(said)) return { text: `${cmd} timed out`, isOffRepo: false }
+  return cmd === 'git' ? { text: 'git not installed', isOffRepo: true } : { text: 'gh not installed', isOffRepo: false }
+}
+
+/** Runs gh: its output, or why there is none. */
+async function runGh($: EngineInterface, args: string[]): Promise<{ stdout: string } | Trouble> {
+  try {
+    const r = await $.process.run(['gh', ...args], { timeoutMs: 20_000 })
+    return r.exitCode === 0 ? { stdout: r.stdout } : trouble(r.stderr)
+  } catch (err) {
+    return unstarted('gh', err)
+  }
+}
+
+/** Parses gh's JSON; output it can't read is a failure, not a crash. */
+function parsed<T>(stdout: string): T | Trouble {
+  try {
+    return JSON.parse(stdout) as T
+  } catch (err) {
+    return failed(`unreadable output: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+const isTrouble = (v: unknown): v is Trouble => typeof v === 'object' && v !== null && 'isOffRepo' in v
 // A meter turns amber here, and red once a limit is spent.
 const WARN_AT = 75
 // A limit this full, or context this close to compacting, gets a row of its own.
@@ -238,46 +274,34 @@ function loadPrs($: EngineInterface): Promise<void> {
   }
   fetchingPrs = (async () => {
     let branch = ''
+    let off: Trouble | null = null
     try {
       const b = await $.process.run(['git', 'branch', '--show-current'], { timeoutMs: 5000 })
-      branch = b.exitCode === 0 ? b.stdout.trim() : ''
-    } catch {
-      branch = ''
+      if (b.exitCode === 0) branch = b.stdout.trim()
+      else if (trouble(b.stderr).isOffRepo) off = trouble(b.stderr)
+    } catch (err) {
+      const t = unstarted('git', err)
+      if (t.isOffRepo) off = t
     }
     const kept = (await read($, prs))?.prs ?? []
-    try {
-      const r = await $.process.run(
-        ['gh', 'pr', 'list', '--state', 'open', '--limit', '30', '--json', 'number,title,headRefName,url,isDraft,statusCheckRollup'],
-        { timeoutMs: 20_000 },
-      )
-      if (r.exitCode !== 0) {
-        const t = trouble(r.stderr, r.exitCode)
-        return void (await put({ branch, prs: t.isOffRepo ? [] : kept, error: t.text, isOffRepo: t.isOffRepo }))
-      }
-      const raw = JSON.parse(r.stdout) as {
-        number: number
-        title: string
-        headRefName: string
-        url?: string
-        isDraft: boolean
-        statusCheckRollup?: RawCheck[]
-      }[]
-      await put({
-        branch,
-        error: null,
-        prs: raw.map(p => ({
-          number: p.number,
-          title: p.title,
-          branch: p.headRefName,
-          url: p.url ?? '',
-          isDraft: p.isDraft,
-          checks: checksOf(p.statusCheckRollup),
-        })),
-      })
-    } catch (err) {
-      const t = trouble(err instanceof Error ? err.message : String(err))
-      await put({ branch, prs: kept, error: t.text, isOffRepo: t.isOffRepo })
-    }
+    // Off a repository gh has nothing to say (and needn't be installed): don't ask it.
+    const out = off ?? (await runGh($, ['pr', 'list', '--state', 'open', '--limit', '30', '--json', 'number,title,headRefName,url,isDraft,statusCheckRollup']))
+    const raw = isTrouble(out)
+      ? out
+      : parsed<{ number: number; title: string; headRefName: string; url?: string; isDraft: boolean; statusCheckRollup?: RawCheck[] }[]>(out.stdout)
+    if (isTrouble(raw)) return void (await put({ branch, prs: raw.isOffRepo ? [] : kept, error: raw.text, isOffRepo: raw.isOffRepo }))
+    await put({
+      branch,
+      error: null,
+      prs: raw.map(p => ({
+        number: p.number,
+        title: p.title,
+        branch: p.headRefName,
+        url: p.url ?? '',
+        isDraft: p.isDraft,
+        checks: checksOf(p.statusCheckRollup),
+      })),
+    })
   })().finally(() => {
     fetchingPrs = null
   })
