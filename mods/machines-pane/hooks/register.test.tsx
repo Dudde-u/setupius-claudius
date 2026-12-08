@@ -150,6 +150,7 @@ async function page(ui: Ui): Promise<string> {
     .filter(n => n.type === 'Text' || n.type === 'Button')
     .map(n => n.text)
     .join('\n')
+    .replace(/\n · \n/g, ' · ')
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -191,10 +192,12 @@ test('one host down keeps its last values; the other draws in full', { options: 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     const text = await page(ui)
-    expect(text).toMatch(/ci-mac · CI/)
+    expect(text).toMatch(/ci-mac\n · CI/)
+    expect(text).toMatch(/NETWORK[\s\S]*VITALS[\s\S]*HARDWARE[\s\S]*SYSTEM/)
+    expect(text).toMatch(/memory\n███░░░░░░░ \n26% used of 8 GB/)
     expect(text).toMatch(/Tailscale · direct on LAN 192\.168\.1\.20/)
     expect(text).toMatch(/CPU 98°/)
-    expect(text).toMatch(/agent-box · agents/)
+    expect(text).toMatch(/agent-box\n · agents/)
     expect(text).toMatch(/unreachable · last seen 20m ago/)
     expect(text).toMatch(/Operation timed out/)
     expect(text).toMatch(/as of 20m ago:/)
@@ -212,7 +215,7 @@ test('a host another session probed a moment ago is not probed again', { options
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(calls).toEqual([])
-  expect(await page(ui)).toMatch(/ci-mac\n · fine/)
+  expect(await page(ui)).toMatch(/ci-mac\nall fine/)
   await ui.unmount()
 })
 

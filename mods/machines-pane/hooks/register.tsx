@@ -264,7 +264,7 @@ function gb(kb: number): string {
 }
 
 type Tone = 'ok' | 'warn' | 'bad'
-type Line = { label: string; text: string; tone: Tone }
+type Line = { label: string; text: string; tone: Tone; pct?: number }
 
 const COLOR: Record<Tone, string | undefined> = { ok: undefined, warn: 'warning', bad: 'error' }
 const worst = (a: Tone, b: Tone): Tone => (a === 'bad' || b === 'bad' ? 'bad' : a === 'warn' || b === 'warn' ? 'warn' : 'ok')
@@ -370,7 +370,12 @@ export function linesOf(h: HostSnap, now: number): Line[] {
     const used = 100 - free
     const swap = f.swap ? ` · swap ${f.swap.replace(/\.\d+M$/, 'M')}` : ''
     const total = Number.isNaN(mem) ? '' : ` of ${Math.round(mem / 2 ** 30)} GB`
-    out.push({ label: 'ram', text: `${used}% used${total}${swap}`, tone: used >= 90 ? 'bad' : used >= 80 ? 'warn' : 'ok' })
+    out.push({
+      label: 'ram',
+      text: `${used}% used${total}${swap}`,
+      tone: used >= 90 ? 'bad' : used >= 80 ? 'warn' : 'ok',
+      pct: used,
+    })
   }
 
   // disk
@@ -381,6 +386,7 @@ export function linesOf(h: HostSnap, now: number): Line[] {
       label: 'disk',
       text: `${pct}% used · ${gb(availKb)} free of ${gb(size)}`,
       tone: pct >= 90 ? 'bad' : pct >= 80 ? 'warn' : 'ok',
+      pct,
     })
   }
 
@@ -481,6 +487,33 @@ export function linesOf(h: HostSnap, now: number): Line[] {
   return out
 }
 
+// The rows of a card, grouped under a heading each, and what each row is called there.
+const GROUPS = [
+  { title: 'NETWORK', labels: ['reach', 'ci'] },
+  { title: 'VITALS', labels: ['temp', 'load', 'ram', 'disk'] },
+  { title: 'HARDWARE', labels: ['ssd', 'power'] },
+  { title: 'SYSTEM', labels: ['svc', 'sys'] },
+]
+const NAME: Record<string, string> = {
+  reach: 'link',
+  ci: 'CI',
+  temp: 'temp',
+  load: 'load',
+  ram: 'memory',
+  disk: 'disk',
+  ssd: 'SSD',
+  power: 'power',
+  svc: 'services',
+  sys: 'system',
+}
+const LABEL_W = 10
+
+/** A ten-cell bar for a percentage. */
+export function bar(pct: number): string {
+  const n = Math.max(0, Math.min(10, Math.round(pct / 10)))
+  return '█'.repeat(n) + '░'.repeat(10 - n)
+}
+
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'machines', description: 'Open the machines pane and probe every host now' })
@@ -502,14 +535,37 @@ export const register: Register = (on, options) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const snap = await read($, snapshot)
     const now = await $.clock.now()
-    if (snap === null) return <Text>Probing machines…</Text>
+    if (snap === null) return <Text dimColor>Probing machines…</Text>
     if (snap.note) return <Text wrap="wrap">{snap.note}</Text>
+
+    // One line's value: its parts with dim dots between, wrapping at a part, not mid-word.
+    const value = (key: string, l: Line) => {
+      const parts = l.text.split(' · ')
+      return (
+        <Box key={key} flexDirection="row" flexWrap="wrap" flexShrink={1}>
+          {l.pct !== undefined ? (
+            <Text key="bar" color={l.tone === 'ok' ? 'success' : COLOR[l.tone]}>{`${bar(l.pct)} `}</Text>
+          ) : null}
+          {parts.flatMap((p, i) => [
+            i > 0 ? (
+              <Text key={`d${i}`} dimColor>
+                {' · '}
+              </Text>
+            ) : null,
+            <Text key={`p${i}`} color={COLOR[l.tone]}>
+              {p}
+            </Text>,
+          ])}
+        </Box>
+      )
+    }
 
     const card = (host: HostSnap) => {
       const lines = linesOf(host, now)
       const down = !host.ok
       const tone: Tone = down ? 'bad' : lines.reduce<Tone>((t, l) => worst(t, l.tone), 'ok')
       const glyph = down ? '✕' : tone === 'ok' ? '●' : '◆'
+      const flagged = lines.filter(l => l.tone !== 'ok').map(l => NAME[l.label] ?? l.label)
       const status = down
         ? host.seenAt
           ? `unreachable · last seen ${ago(host.seenAt, now)}`
@@ -517,31 +573,56 @@ export const register: Register = (on, options) => {
             ? 'unreachable'
             : 'probing…'
         : tone === 'ok'
-          ? 'fine'
-          : tone === 'warn'
-            ? 'check'
-            : 'problem'
+          ? 'all fine'
+          : `${tone === 'warn' ? 'check' : 'problem'}: ${flagged.join(', ')}`
+      const accent = down ? 'error' : tone === 'ok' ? 'success' : COLOR[tone]
+      const byLabel = new Map(lines.map(l => [l.label, l]))
+      const groups = GROUPS.map(g => ({ ...g, lines: g.labels.flatMap(k => byLabel.get(k) ?? []) })).filter(
+        g => g.lines.length,
+      )
       return (
-        <Box key={`h-${host.alias}`} flexDirection="column" marginBottom={1}>
-          <Box>
-            <Text color={down ? 'error' : tone === 'ok' ? 'success' : COLOR[tone]}>{`${glyph} `}</Text>
-            <Text weight="bold" wrap="truncate-end">
-              {host.label ? `${host.alias} · ${host.label}` : host.alias}
+        <Box
+          key={`h-${host.alias}`}
+          flexDirection="column"
+          borderStyle="round"
+          borderColor={tone === 'ok' ? undefined : accent}
+          borderDimColor={tone === 'ok'}
+          paddingX={1}
+          marginBottom={1}
+        >
+          <Box key="head" flexDirection="row" justifyContent="space-between" columnGap={2}>
+            <Box key="name" flexDirection="row" flexShrink={0}>
+              <Text key="g" color={accent}>{`${glyph} `}</Text>
+              <Text key="a" weight="bold">{host.alias}</Text>
+              {host.label ? <Text key="l" dimColor>{` · ${host.label}`}</Text> : null}
+            </Box>
+            <Text key="s" color={accent} wrap="truncate-end">
+              {status}
             </Text>
-            <Text color={COLOR[tone]} wrap="truncate-end">{` · ${status}`}</Text>
           </Box>
           {down && host.error ? (
-            <Text color="error" wrap="truncate-end">
-              {`  ${host.error}`}
+            <Text key="err" color="error" wrap="wrap">
+              {host.error}
             </Text>
           ) : null}
-          {down && host.seenAt ? <Text wrap="truncate-end">{`  as of ${ago(host.seenAt, now)}:`}</Text> : null}
-          {lines.map(l => (
-            <Box key={`${host.alias}-${l.label}`}>
-              <Text>{`  ${l.label.padEnd(6)}`}</Text>
-              <Text color={COLOR[l.tone]} wrap="wrap">
-                {l.text}
+          {down && host.seenAt ? (
+            <Text key="asof" dimColor>{`as of ${ago(host.seenAt, now)}:`}</Text>
+          ) : null}
+          {groups.map(g => (
+            <Box key={`g-${g.title}`} flexDirection="column" marginTop={1}>
+              <Text key="t" dimColor weight="bold">
+                {g.title}
               </Text>
+              {g.lines.map(l => (
+                <Box key={`l-${l.label}`} flexDirection="row">
+                  <Box key="k" width={LABEL_W} flexShrink={0}>
+                    <Text dimColor={l.tone === 'ok'} color={COLOR[l.tone]}>
+                      {NAME[l.label] ?? l.label}
+                    </Text>
+                  </Box>
+                  {value('v', l)}
+                </Box>
+              ))}
             </Box>
           ))}
         </Box>
@@ -552,9 +633,12 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column">
         {snap.hosts.map(card)}
-        <Button key="refresh" plain hotkey="r" onPress={() => void tick($, options, true)}>
-          {`Refresh now${newest ? ` (probed ${ago(newest, now)})` : ''}`}
-        </Button>
+        <Box key="foot" flexDirection="row" columnGap={2}>
+          <Button key="refresh" plain hotkey="r" onPress={() => void tick($, options, true)}>
+            Refresh now
+          </Button>
+          {newest ? <Text key="when" dimColor>{`probed ${ago(newest, now)}`}</Text> : null}
+        </Box>
       </Box>
     )
   })
