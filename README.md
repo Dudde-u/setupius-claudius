@@ -3,12 +3,44 @@
 My Claude Code setup: mods (Claude Code plugins that change its interface) kept under
 version control.
 
+## Quick start
+
+```
+git clone https://github.com/Dudde-u/setupius-claudius ~/setupius-claudius
+~/setupius-claudius/setup.sh
+```
+
+The script asks which mods to turn on. Then start a new Claude session. It needs
+`python3` (macOS and most Linux have it).
+
+pr-pane and sessions-pane also need the GitHub CLI (`gh`), logged in. The script checks.
+On a terminal it offers to install `gh` (with brew, apt, dnf or pacman, whichever you
+have) and to run `gh auth login`, asking before each; say no, or run it without a
+terminal, and it prints the commands to run yourself. `--no-deps` skips the check.
+
+`setup.sh` lists each mod's folder in this clone in `CLAUDE_CODE_PLUGIN_DIRS`, under
+`env` in `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`). Nothing is
+copied, so `git pull` updates the mods. Your other settings and other mod folders stay
+as they are, an older copy of the same mod is swapped for this one, the old file is
+kept as `settings.json.bak`, and running it twice changes nothing.
+
+```
+./setup.sh                      ask about each mod
+./setup.sh --all                every mod, no questions
+./setup.sh usage-band pr-pane   just these
+./setup.sh --remove pr-pane     take mods back out
+./setup.sh --list               show the mods and which are on
+./setup.sh --dry-run --all      show the change, write nothing (installs nothing)
+./setup.sh --no-deps pr-pane    skip the gh check
+```
+
 ## Mods
 
-Each folder under `mods/` is one mod. To use one, copy it to `~/.claude/mods/<name>/`
-and list that folder in `CLAUDE_CODE_PLUGIN_DIRS`. Interactive sessions reload it when
-a turn ends. Claude Code lays its own API types in `<mod>/.claude-plugin/types/` when
-it loads a mod (git ignores them), and each mod's `tsconfig.json` extends those types.
+Each folder under `mods/` is one mod. `setup.sh` turns them on; by hand, add the
+folder's absolute path to `CLAUDE_CODE_PLUGIN_DIRS` (paths joined by `:`) in the `env`
+of `~/.claude/settings.json`. Interactive sessions reload a mod when a turn ends.
+Claude Code lays its own API types in `<mod>/.claude-plugin/types/` when it loads a
+mod (git ignores them), and each mod's `tsconfig.json` extends those types.
 
 Check a mod with:
 
