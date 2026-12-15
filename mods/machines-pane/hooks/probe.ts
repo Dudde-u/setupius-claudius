@@ -12,6 +12,11 @@ export const PROBE = String.raw`
 mode="$1"; cidir="$2"
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 k() { printf '%s=%s\n' "$1" "$(printf '%s' "$2" | tr '\n' ' ')"; }
+# Run a command for at most $1 seconds, with nothing on stdin (macOS has no timeout(1);
+# perl's alarm outlives the exec). Without this, a command that hangs on the host
+# (claude does over ssh when it can't reach the keychain) eats the whole probe, and is
+# left running there after ssh gives up.
+lim() { t="$1"; shift; perl -e 'alarm shift; exec @ARGV or exit 127' "$t" "$@" </dev/null; }
 k now "$(date +%s)"
 k os "$(sw_vers -productVersion 2>/dev/null)"
 k ncpu "$(sysctl -n hw.ncpu 2>/dev/null)"
@@ -116,11 +121,11 @@ if [ "$mode" = slow ]; then
     -e 's/^ *"AppleRawMaxCapacity" = \([0-9]*\)$/batt_max=\1/p' \
     -e 's/^ *"DesignCapacity" = \([0-9]*\)$/batt_design=\1/p'
   if command -v claude >/dev/null 2>&1; then
-    a="$(claude agents --json 2>/dev/null)"
+    a="$(lim 10 claude agents --json 2>/dev/null)"
     if [ -n "$a" ]; then
       k agents "$(printf '%s' "$a" | grep -o '"state": *"[a-z_]*"' | sed 's/.*"\([a-z_]*\)"$/\1/' | sort | uniq -c | awk '{printf "%s:%s ", $2, $1}')"
     fi
-    k signin "$(claude auth status --text 2>/dev/null | sed -n 's/^Sign-in ends: *//p')"
+    k signin "$(lim 10 claude auth status --text 2>/dev/null | sed -n 's/^Sign-in ends: *//p')"
   fi
 fi
 k done 1
