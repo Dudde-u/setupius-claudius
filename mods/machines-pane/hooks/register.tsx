@@ -170,7 +170,10 @@ async function probe($: EngineInterface, h: Host, ciDir: string, prev: HostSnap)
     const after = await $.clock.now()
     const f = parseFields(r.stdout)
     if (f.done !== '1') {
-      return { ...next, ok: false, error: sshError(r.stderr, r.exitCode) }
+      // A slow probe that reached the host but didn't finish still counts as tried, so
+      // the next probes are fast ones instead of the same slow one every minute.
+      const reached = slow && f.now !== undefined
+      return { ...next, ok: false, error: sshError(r.stderr, r.exitCode), slowAt: reached ? now : prev.slowAt }
     }
     const remoteNow = Number(f.now) * 1000
     const SLOW_KEYS = /^(smart_|batt_cycles|batt_max|batt_design|agents|signin)/
